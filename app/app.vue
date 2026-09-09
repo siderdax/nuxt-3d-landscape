@@ -16,6 +16,9 @@
       <NuxtLink to="/arctic" class="nav-link" active-class="active">
         <span class="nav-icon">❄️</span> Arctic
       </NuxtLink>
+      <NuxtLink to="/cyclades" class="nav-link" active-class="active">
+        <span class="nav-icon">🏛</span> Cyclades
+      </NuxtLink>
     </nav>
     <NuxtPage />
   </div>
