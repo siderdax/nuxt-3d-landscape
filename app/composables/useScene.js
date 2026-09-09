@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { Reflector } from 'three/examples/jsm/objects/Reflector.js'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { useCameraMove } from './useCameraMove'
 
@@ -624,6 +625,7 @@ export function useScene(containerRef) {
   const texAssets = []
   let cloudGroups = []
   let lakeMaterial
+  let lakeReflector
   let grassWindShader = null
   let terrainHeights = {}
 
@@ -932,6 +934,18 @@ export function useScene(containerRef) {
     // only the bowl (lake) and the stream dips go underneath it
     const size = 200
     const segments = 160
+    // real-time mirror underneath the animated ripple overlay
+    const mirror = new Reflector(new THREE.PlaneGeometry(size, size), {
+      clipBias: 0.003,
+      textureWidth: 1024,
+      textureHeight: 1024,
+      color: 0x8fa8b8,
+    })
+    mirror.rotation.x = -Math.PI / 2
+    mirror.position.y = WATER_Y - 0.45
+    scene.add(mirror)
+    lakeReflector = mirror
+
     const geo = new THREE.PlaneGeometry(size, size, segments, segments)
     geo.rotateX(-Math.PI / 2)
 
@@ -940,7 +954,7 @@ export function useScene(containerRef) {
         uTime: { value: 0 },
         uColor1: { value: new THREE.Color(0x1a5276) },
         uColor2: { value: new THREE.Color(0x2e86c1) },
-        uOpacity: { value: 0.82 },
+        uOpacity: { value: 0.34 },
       },
       vertexShader: /* glsl */ `
         uniform float uTime;
@@ -2973,6 +2987,7 @@ export function useScene(containerRef) {
     window.removeEventListener('resize', onResize)
     stopCameraMove?.()
     controls?.dispose()
+    lakeReflector?.dispose()
     if (renderer) {
       const container = containerRef.value
       if (container && renderer.domElement.parentNode === container) {
