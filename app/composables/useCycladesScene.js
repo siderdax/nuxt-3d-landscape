@@ -1,5 +1,9 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { LoftGeometry } from 'three/addons/geometries/LoftGeometry.js'
+import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js'
+import { Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg'
+import { createNoise2D } from 'simplex-noise'
 import { useCameraMove } from './useCameraMove'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
@@ -42,6 +46,288 @@ function vhash(x, y, z) {
   return (h - Math.floor(h)) * 2 - 1
 }
 
+function mulberry32(seed) {
+  let a = seed >>> 0
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function makeFbm(seed, octaves = 4) {
+  const noise = createNoise2D(mulberry32(seed))
+  return (x, y) => {
+    let v = 0, amp = 0.5, f = 1, norm = 0
+    for (let o = 0; o < octaves; o++) {
+      v += noise(x * f, y * f) * amp
+      norm += amp
+      amp *= 0.5
+      f *= 2.1
+    }
+    return v / norm
+  }
+}
+
+// linear-space texture (normal maps must stay NoColorSpace)
+function toTexLinear(canvas) {
+  const t = new THREE.CanvasTexture(canvas)
+  t.colorSpace = THREE.NoColorSpace
+  t.anisotropy = 8
+  return t
+}
+
+// Sobel height->normal (OpenGL +Y up), luminance of src canvas used as height
+function heightToNormalCanvas(src, strength = 2.0) {
+  const w = src.width, h = src.height
+  const sctx = src.getContext('2d')
+  const sdata = sctx.getImageData(0, 0, w, h).data
+  const out = document.createElement('canvas')
+  out.width = w
+  out.height = h
+  const octx = out.getContext('2d')
+  const img = octx.createImageData(w, h)
+  const dst = img.data
+  const sample = (x, y) => {
+    const sx = ((x % w) + w) % w
+    const sy = ((y % h) + h) % h
+    const i = (sy * w + sx) * 4
+    return (sdata[i] * 0.299 + sdata[i + 1] * 0.587 + sdata[i + 2] * 0.114) / 255
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = sample(x - 1, y - 1), t = sample(x, y - 1), tr = sample(x + 1, y - 1)
+      const l = sample(x - 1, y), r = sample(x + 1, y)
+      const bl = sample(x - 1, y + 1), b = sample(x, y + 1), br = sample(x + 1, y + 1)
+      const dX = (tr + 2 * r + br) - (tl + 2 * l + bl)
+      const dY = (bl + 2 * b + br) - (tl + 2 * t + tr)
+      const nx = -dX * strength, ny = dY * strength, nz = 1
+      const inv = 1 / Math.hypot(nx, ny, nz)
+      const i = (y * w + x) * 4
+      dst[i] = ((nx * inv) * 0.5 + 0.5) * 255
+      dst[i + 1] = ((ny * inv) * 0.5 + 0.5) * 255
+      dst[i + 2] = ((nz * inv) * 0.5 + 0.5) * 255
+      dst[i + 3] = 255
+    }
+  }
+  octx.putImageData(img, 0, 0)
+  return out
+}
+
+// tileable fBm-based normal map texture (for plaster/mortar micro-relief)
+function makeTileNormalTex(seed, S = 256, strength = 1.8, repeat = 3) {
+  const fbm = makeFbm(seed, 5)
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const img = ctx.createImageData(S, S)
+  const d = img.data
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      // wrap-safe noise via 2D torus embedding
+      const a = (x / S) * Math.PI * 2, b = (y / S) * Math.PI * 2
+      const v = fbm(Math.cos(a) * 3 + Math.cos(b) * 0.7, Math.sin(a) * 3 + Math.sin(b) * 0.7)
+      const g = (v * 0.5 + 0.5) * 255
+      const i = (y * S + x) * 4
+      d[i] = d[i + 1] = d[i + 2] = g
+      d[i + 3] = 255
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  const tex = toTexLinear(heightToNormalCanvas(c, strength))
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+  tex.repeat.set(repeat, repeat)
+  return tex
+}
+
+// loft a chain of elliptical cross-sections along +X into one solid mesh.
+// sections: [{x, cy, cz=0, ry, rz}] — every ring gets `seg` verts, caps sealed.
+function makeLoft(sections, seg = 14) {
+  const rings = sections.map((s) => {
+    const cz = s.cz || 0
+    const ring = []
+    for (let j = 0; j < seg; j++) {
+      const a = (j / seg) * Math.PI * 2
+      ring.push(new THREE.Vector3(s.x, s.cy + Math.cos(a) * s.ry, cz + Math.sin(a) * s.rz))
+    }
+    return ring
+  })
+  const g = new LoftGeometry(rings, { closed: true, capStart: true, capEnd: true })
+  return g
+}
+
+// ---------- animal + decal canvases ----------
+
+// orange tabby / grey coat: base, stripes along the body, speckle
+function makeCoatCanvas(base, stripe, S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const g = ctx.createLinearGradient(0, 0, 0, S)
+  g.addColorStop(0, base)
+  g.addColorStop(1, stripe)
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, S, S)
+  ctx.strokeStyle = 'rgba(0,0,0,0.15)'
+  for (let i = 0; i < 14; i++) {
+    const y = Math.random() * S
+    ctx.lineWidth = 3 + Math.random() * 6
+    ctx.beginPath()
+    ctx.moveTo(-10, y)
+    ctx.bezierCurveTo(S * 0.3, y - 14 - Math.random() * 10, S * 0.7, y + 10 + Math.random() * 12, S + 10, y - 6)
+    ctx.stroke()
+  }
+  for (let i = 0; i < 2600; i++) {
+    ctx.fillStyle = Math.random() < 0.5 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'
+    ctx.fillRect(Math.random() * S, Math.random() * S, 1.5, 1.5)
+  }
+  return c
+}
+
+// gull wing: white base, grey coverts, black primaries with feather separations
+function makeWingCanvas(S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const g = ctx.createLinearGradient(0, 0, S, 0)
+  g.addColorStop(0, '#f4f4f0')
+  g.addColorStop(0.55, '#d8dad6')
+  g.addColorStop(0.78, '#9aa0a4')
+  g.addColorStop(0.9, '#3c4044')
+  g.addColorStop(1, '#26292c')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, S, S)
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)'
+  ctx.lineWidth = 2
+  for (let i = 0; i < 10; i++) {
+    const x = S * (0.55 + i * 0.045)
+    ctx.beginPath()
+    ctx.moveTo(x, S * 0.08)
+    ctx.quadraticCurveTo(x + S * 0.05, S * 0.5, x - S * 0.02, S * 0.95)
+    ctx.stroke()
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)'
+  for (let i = 0; i < 7; i++) {
+    const y = S * (0.12 + i * 0.12)
+    ctx.beginPath()
+    ctx.moveTo(0, y)
+    ctx.quadraticCurveTo(S * 0.3, y + 8, S * 0.55, y)
+    ctx.stroke()
+  }
+  return c
+}
+
+// branching plaster crack (transparent bg)
+function makeCrackCanvas(S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const branch = (x, y, ang, len, w) => {
+    if (len < 6 || w < 0.4) return
+    ctx.strokeStyle = `rgba(40,36,30,${0.14 + Math.random() * 0.1})`
+    ctx.lineWidth = w
+    const nx = x + Math.cos(ang) * len
+    const ny = y + Math.sin(ang) * len
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(nx, ny)
+    ctx.stroke()
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)'
+    ctx.lineWidth = Math.max(0.4, w * 0.5)
+    ctx.beginPath()
+    ctx.moveTo(x + 1, y - 1)
+    ctx.lineTo(nx + 1, ny - 1)
+    ctx.stroke()
+    branch(nx, ny, ang + (Math.random() - 0.5) * 0.9, len * 0.72, w * 0.72)
+    if (Math.random() < 0.5) branch(nx, ny, ang + (Math.random() - 0.5) * 2, len * 0.5, w * 0.6)
+  }
+  branch(S * 0.5, 4, Math.PI / 2 + (Math.random() - 0.5) * 0.6, S * 0.24, 1.4)
+  branch(S * 0.3, S * 0.15, Math.PI / 2 + (Math.random() - 0.5) * 0.8, S * 0.18, 1)
+  branch(S * 0.7, S * 0.3, Math.PI / 2 + (Math.random() - 0.5) * 0.5, S * 0.16, 1)
+  return c
+}
+
+// white bird-droppings / limewash drip streaks (transparent bg)
+function makeStainCanvas(S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  for (let i = 0; i < 26; i++) {
+    const x = Math.random() * S
+    const len = S * (0.2 + Math.random() * 0.6)
+    const w = 2 + Math.random() * 7
+    const g = ctx.createLinearGradient(0, 0, 0, len)
+    g.addColorStop(0, 'rgba(252,250,244,0.6)')
+    g.addColorStop(0.75, 'rgba(250,247,240,0.35)')
+    g.addColorStop(1, 'rgba(250,247,240,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x, 0, w, len)
+    ctx.beginPath()
+    ctx.arc(x + w / 2, len * 0.9, w * 1.4, 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(252,250,244,0.35)'
+    ctx.fill()
+  }
+  return c
+}
+
+// taverna sign board: painted fish + greek lettering over dark wood
+function makeSignCanvas(S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#5a4632'
+  ctx.fillRect(0, 0, S, S)
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)'
+  for (let i = 0; i < 8; i++) {
+    ctx.lineWidth = 1 + Math.random() * 2
+    ctx.beginPath()
+    ctx.moveTo(0, (i + Math.random()) * S / 8)
+    ctx.lineTo(S, (i + Math.random()) * S / 8)
+    ctx.stroke()
+  }
+  ctx.fillStyle = '#f2ead6'
+  ctx.beginPath()
+  ctx.ellipse(S * 0.32, S * 0.5, S * 0.16, S * 0.09, 0, 0, Math.PI * 2)
+  ctx.moveTo(S * 0.46, S * 0.5)
+  ctx.lineTo(S * 0.56, S * 0.38)
+  ctx.lineTo(S * 0.56, S * 0.62)
+  ctx.closePath()
+  ctx.fill()
+  ctx.fillStyle = '#3a2c1c'
+  ctx.beginPath()
+  ctx.arc(S * 0.24, S * 0.48, S * 0.018, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.font = `bold ${Math.floor(S * 0.17)}px Georgia, serif`
+  ctx.textAlign = 'center'
+  ctx.fillText('ΤΑΒΕΡΝΑ', S * 0.62, S * 0.78)
+  ctx.strokeStyle = 'rgba(242,234,214,0.85)'
+  ctx.lineWidth = 4
+  ctx.strokeRect(6, 6, S - 12, S - 12)
+  return c
+}
+
+// sea foam speckle (tiled alpha texture)
+function makeFoamCanvas(S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const fbm = makeFbm(1337, 4)
+  const img = ctx.createImageData(S, S)
+  const d = img.data
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const a = (x / S) * Math.PI * 2, b = (y / S) * Math.PI * 2
+      const v = fbm(Math.cos(a) * 4, Math.sin(a) * 4) * 0.6 + fbm(Math.cos(b) * 4 + 9, Math.sin(b) * 4 + 9) * 0.4
+      const i = (y * S + x) * 4
+      d[i] = d[i + 1] = d[i + 2] = 255
+      d[i + 3] = v > 0.28 ? Math.min(255, (v - 0.28) * 420) : 0
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  return c
+}
+
 // ---------- whitewash plaster textures ----------
 
 // limewash wall: mottled white, drip streaks, base grime, hand-darkening
@@ -80,6 +366,22 @@ function makePlasterCanvas(S = 1024) {
       ? `rgba(255,255,255,${0.05 + Math.random() * 0.08})`
       : `rgba(120,112,96,${0.03 + Math.random() * 0.06})`
     ctx.fillRect(Math.random() * S, Math.random() * S, 1 + Math.random(), 1 + Math.random())
+  }
+  // organic fBm mottling (lime application unevenness beyond random blobs)
+  {
+    const fbm = makeFbm(42, 5)
+    const img = ctx.getImageData(0, 0, S, S)
+    const d = img.data
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const v = fbm(x * 0.015, y * 0.015) * 14
+        const i = (y * S + x) * 4
+        d[i] = Math.max(0, Math.min(255, d[i] + v))
+        d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + v))
+        d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + v * 0.9))
+      }
+    }
+    ctx.putImageData(img, 0, 0)
   }
   // base grime (darker near the ground / hand-touch height)
   const gB = ctx.createLinearGradient(0, S, 0, S - S * 0.16)
@@ -187,41 +489,41 @@ function makeStonePatchCanvas(S = 256) {
   const c = document.createElement('canvas')
   c.width = c.height = S
   const ctx = c.getContext('2d')
-  ctx.fillStyle = '#f4f1ea'
+  // mortar bedding fills the whole patch; stone blocks are laid in courses over it
+  ctx.fillStyle = '#ddd6c4'
   ctx.fillRect(0, 0, S, S)
-  // rough basalt blocks, irregular edges (like the T-shaped patch in the photo)
-  const shades = ['#8a8378', '#97907f', '#7c766c', '#a29a8c', '#6f6a60']
-  for (let i = 0; i < 30; i++) {
-    const x = 24 + Math.random() * (S - 64)
-    const y = 24 + Math.random() * (S - 64)
-    const w = 24 + Math.random() * 44, h = 16 + Math.random() * 34
-    ctx.fillStyle = shades[Math.floor(Math.random() * shades.length)]
-    ctx.beginPath()
-    const pts = 7
-    for (let k = 0; k <= pts; k++) {
-      const a = (k / pts) * Math.PI * 2
-      const r = 1 + Math.random() * 0.35
-      const px = x + Math.cos(a) * (w / 2) * r
-      const py = y + Math.sin(a) * (h / 2) * r
-      if (k === 0) ctx.moveTo(px, py)
-      else ctx.lineTo(px, py)
+  const shades = ['#8a8378', '#97907f', '#7c766c', '#a29a8c', '#6f6a60', '#8f887a']
+  let y = -6
+  while (y < S) {
+    const h = 16 + Math.random() * 18
+    let x = -10 - Math.random() * 30
+    while (x < S) {
+      const w = 22 + Math.random() * 38
+      ctx.fillStyle = shades[Math.floor(Math.random() * shades.length)]
+      ctx.beginPath()
+      const pts = 6
+      const bx = x + 2, by = y + 2, bw = w - 4, bh = h - 4
+      for (let k = 0; k <= pts; k++) {
+        const j = 2
+        const corners = [
+          [bx + Math.random() * j, by + Math.random() * j],
+          [bx + bw - Math.random() * j, by + Math.random() * j],
+          [bx + bw - Math.random() * j, by + bh - Math.random() * j],
+          [bx + Math.random() * j, by + bh - Math.random() * j]
+        ]
+        const p = corners[k % 4]
+        if (k === 0) ctx.moveTo(p[0], p[1])
+        else ctx.lineTo(p[0], p[1])
+      }
+      ctx.closePath()
+      ctx.fill()
+      for (let m = 0; m < 26; m++) {
+        ctx.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.16)' : 'rgba(255,255,255,0.12)'
+        ctx.fillRect(bx + Math.random() * bw, by + Math.random() * bh, 1.5, 1.5)
+      }
+      x += w
     }
-    ctx.closePath()
-    ctx.fill()
-    for (let j = 0; j < 40; j++) {
-      ctx.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.2)' : 'rgba(255,255,255,0.15)'
-      ctx.fillRect(x - w / 2 + Math.random() * w, y - h / 2 + Math.random() * h, 1.5, 1.5)
-    }
-  }
-  // white mortar gaps show through
-  ctx.strokeStyle = 'rgba(244,241,234,0.9)'
-  ctx.lineWidth = 3
-  for (let i = 0; i < 60; i++) {
-    const x = Math.random() * S, y = Math.random() * S
-    ctx.beginPath()
-    ctx.moveTo(x, y)
-    ctx.lineTo(x + (Math.random() - 0.5) * 50, y + (Math.random() - 0.5) * 50)
-    ctx.stroke()
+    y += h
   }
   return c
 }
@@ -358,6 +660,8 @@ export function useCycladesScene(containerRef) {
   let bells = null
   let birds = null
   let cat = null
+  let seaMapRef = null
+  let foamMapRef = null
   let swayUniforms = []
 
   function init() {
@@ -508,6 +812,8 @@ export function useCycladesScene(containerRef) {
       }
       if (birds) for (const b of birds) updateBird(b, elapsed, delta)
       if (cat) updateCat(cat, elapsed)
+      if (seaMapRef) seaMapRef.offset.x += delta * 0.003
+      if (foamMapRef) foamMapRef.offset.x -= delta * 0.012
       orbit.update()
       renderer.render(scene, camera)
     }
@@ -535,8 +841,16 @@ export function useCycladesScene(containerRef) {
 
     const mortarTex = toTex(makeMortarCanvas())
     texAssets.push(mortarTex)
+    const mortarNormal = toTexLinear(heightToNormalCanvas(makeMortarCanvas(512), 2.4))
+    mortarNormal.wrapS = mortarNormal.wrapT = THREE.RepeatWrapping
+    mortarNormal.repeat.set(4, 8)
+    const mortarMicro = makeTileNormalTex(77, 256, 1.4, 10)
+    texAssets.push(mortarNormal, mortarMicro)
     const mortarMat = new THREE.MeshStandardMaterial({
-      map: mortarTex, bumpMap: mortarTex, bumpScale: 0.4,
+      map: mortarTex,
+      normalMap: mortarNormal,
+      normalScale: new THREE.Vector2(1.1, 1.1),
+      roughnessMap: mortarTex,
       color: 0xffffff, roughness: 0.9
     })
     // gently curving street, extended both behind the camera (+z) and into the far town (-z)
@@ -558,9 +872,9 @@ export function useCycladesScene(containerRef) {
     scene.add(pathMesh)
 
     // instanced rounded basalt cobbles across the full street
-    const stoneGeo = new THREE.IcosahedronGeometry(0.09, 1)
-    stoneGeo.scale(1, 0.55, 1)
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.05 })
+    const stoneGeo = new THREE.IcosahedronGeometry(0.085, 1)
+    stoneGeo.scale(1, 0.45, 1)
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.05, normalMap: mortarMicro, normalScale: new THREE.Vector2(0.6, 0.6) })
     const dummy = new THREE.Object3D()
     const color = new THREE.Color()
     const STONES = 2700
@@ -577,8 +891,8 @@ export function useCycladesScene(containerRef) {
       dummy.scale.set(s, s * (0.8 + Math.random() * 0.4), s * (0.85 + Math.random() * 0.3))
       dummy.updateMatrix()
       stones.setMatrixAt(i, dummy.matrix)
-      const v = 0.42 + Math.random() * 0.38
-      color.setRGB(v * 1.05, v * 0.99, v * 0.9)
+      const v = 0.58 + Math.random() * 0.24
+      color.setRGB(v * 1.02, v * 0.98, v * 0.9)
       stones.setColorAt(i, color)
     }
     stones.count = STONES
@@ -602,6 +916,9 @@ export function useCycladesScene(containerRef) {
 
     // sea surface: deep blue with a gradient toward a hazy horizon (fog-free so it reads at distance)
     const seaTex = toTex(makeSeaCanvas())
+    seaTex.wrapS = THREE.RepeatWrapping
+    seaTex.repeat.set(2, 1)
+    seaMapRef = seaTex
     texAssets.push(seaTex)
     const sea = new THREE.Mesh(
       new THREE.PlaneGeometry(900, 480),
@@ -610,6 +927,22 @@ export function useCycladesScene(containerRef) {
     sea.rotation.x = -Math.PI / 2
     sea.position.set(0, -8, -200)
     scene.add(sea)
+
+    // waterline foam: band climbing the cliff face + slick on the water at its foot
+    foamMapRef = toTex(makeFoamCanvas())
+    foamMapRef.wrapS = foamMapRef.wrapT = THREE.RepeatWrapping
+    foamMapRef.repeat.set(24, 1)
+    texAssets.push(foamMapRef)
+    const foamMat = new THREE.MeshStandardMaterial({
+      map: foamMapRef, transparent: true, opacity: 0.85, roughness: 0.4, fog: false, depthWrite: false
+    })
+    const foamWall = new THREE.Mesh(new THREE.PlaneGeometry(300, 1.6), foamMat)
+    foamWall.position.set(0, -7.65, -19.93)
+    scene.add(foamWall)
+    const foamFloor = new THREE.Mesh(new THREE.PlaneGeometry(300, 1.0), foamMat)
+    foamFloor.rotation.x = -Math.PI / 2
+    foamFloor.position.set(0, -7.985, -20.4)
+    scene.add(foamFloor)
 
     // distant hazy headlands (clusters of low hills) on the water
     const isleMat1 = new THREE.MeshStandardMaterial({ color: 0x5484ad, roughness: 0.95, fog: false })
@@ -665,13 +998,18 @@ export function useCycladesScene(containerRef) {
   function createBuildings() {
     const plasterTex = toTex(makePlasterCanvas())
     const plasterBump = toTex(makePlasterBumpCanvas())
-    texAssets.push(plasterTex, plasterBump)
+    const plasterNormal = toTexLinear(heightToNormalCanvas(makePlasterBumpCanvas(), 2.6))
+    plasterNormal.wrapS = plasterNormal.wrapT = THREE.RepeatWrapping
+    plasterNormal.repeat.set(3, 3)
+    texAssets.push(plasterTex, plasterBump, plasterNormal)
     const plasterMat = new THREE.MeshStandardMaterial({
       map: plasterTex, bumpMap: plasterBump, bumpScale: 0.25,
+      normalMap: plasterNormal, normalScale: new THREE.Vector2(0.8, 0.8),
       color: 0xffffff, roughness: 0.92, metalness: 0
     })
     const darkPlaster = new THREE.MeshStandardMaterial({
       map: plasterTex, bumpMap: plasterBump, bumpScale: 0.2,
+      normalMap: plasterNormal, normalScale: new THREE.Vector2(0.7, 0.7),
       color: 0xd8d2c4, roughness: 0.95
     })
 
@@ -706,8 +1044,8 @@ export function useCycladesScene(containerRef) {
     }
 
     // left side (face at x = -SIDE): tall house with the blue door + bougainvillea wall
-    wall(4.5, 10.5, 9, -4.85, 5.25, -5)          // L1: z -9.5..-0.5
-    wall(4.5, 8.5, 7, -4.85, 4.25, 3)            // L2a: z -0.5..6.5 (blue door + tree)
+    const L1 = wall(4.5, 10.5, 9, -4.85, 5.25, -5)          // L1: z -9.5..-0.5
+    const L2a = wall(4.5, 8.5, 7, -4.85, 4.25, 3)            // L2a: z -0.5..6.5 (blue door + tree)
     wall(4.5, 13, 5.5, -4.85, 6.5, -16.25)       // L3: far high house
     wall(4.5, 9.5, 4.5, -4.85, 4.75, -11.5)      // L4: fills the gap
     coping(9, 4.5, -4.85, 10.55, -5)
@@ -717,9 +1055,9 @@ export function useCycladesScene(containerRef) {
     wall(1.9, 0.35, 7, -2.75, 8.7, -4)
 
     // right side (face at x = +SIDE): church wall + bell tower + houses
-    wall(4.5, 9, 3, 4.85, 4.5, -9.5)             // R1a: z -11..-8
-    wall(4.5, 9, 3, 4.85, 4.5, -2.5)             // R1b: z -4..-1 (stone patch)
-    wall(4.5, 7.5, 10, 4.85, 3.75, 4)            // R2: z -1..9 (wooden door)
+    const R1a = wall(4.5, 9, 3, 4.85, 4.5, -9.5)             // R1a: z -11..-8
+    const R1b = wall(4.5, 9, 3, 4.85, 4.5, -2.5)             // R1b: z -4..-1 (stone patch)
+    const R2 = wall(4.5, 7.5, 10, 4.85, 3.75, 4)             // R2: z -1..9 (wooden door)
     wall(4.5, 12, 6, 4.85, 6, -13.5, darkPlaster) // R3: far
     coping(3, 4.5, 4.85, 9.05, -9.5)
     coping(3, 4.5, 4.85, 9.05, -2.5)
@@ -727,9 +1065,9 @@ export function useCycladesScene(containerRef) {
     coping(6, 4.5, 4.85, 12.05, -13.5)
 
     // the street continues behind the camera (+z) so turning around keeps the town going
-    wall(4.5, 9.5, 7.5, -4.85, 4.75, 13.25)        // L5: z 9.5..17
+    const L5 = wall(4.5, 9.5, 7.5, -4.85, 4.75, 13.25)        // L5: z 9.5..17
     wall(4.5, 12, 6.5, -4.85, 6, 20.25)            // L6: z 17..23.5
-    wall(4.5, 8.5, 7, 4.85, 4.25, 12.5)            // R4: z 9..16
+    const R4 = wall(4.5, 8.5, 7, 4.85, 4.25, 12.5)            // R4: z 9..16
     wall(4.5, 11, 7, 4.85, 5.5, 19.5, darkPlaster) // R5: z 16..23
     coping(7.5, 4.5, -4.85, 9.55, 13.25)
     coping(6.5, 4.5, -4.85, 12.05, 20.25)
@@ -748,6 +1086,54 @@ export function useCycladesScene(containerRef) {
     coping(0.9, 2.5, 2.65, 6.05, -15.5)
 
     // the far end opens onto the sea (see createSea) — no town cluster beyond the cliff
+
+    // ---- wall detail pass: crack/stain decals + wall-mounted votive lamp ----
+    // votive oil lamp on a small shelf fixed to the right wall (R1b face at x = 2.6)
+    const lampMat = new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.5, metalness: 0.3 })
+    const lamp = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.02, 0), new THREE.Vector2(0.09, 0.015), new THREE.Vector2(0.11, 0.05),
+      new THREE.Vector2(0.09, 0.07), new THREE.Vector2(0.05, 0.075), new THREE.Vector2(0.045, 0.1)
+    ], 12), lampMat)
+    lamp.position.set(SIDE - 0.22, 1.78, -2.5)
+    lamp.castShadow = true
+    scene.add(lamp)
+    const flame = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 6), new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffa040, emissiveIntensity: 2.4 }))
+    flame.position.set(SIDE - 0.22, 1.9, -2.5)
+    scene.add(flame)
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.6), new THREE.MeshStandardMaterial({ color: 0x9a9284, roughness: 0.95 }))
+    shelf.position.set(SIDE - 0.21, 1.75, -2.5)
+    shelf.castShadow = true
+    scene.add(shelf)
+    for (const sz of [-0.22, 0.22]) {
+      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.05, 0.05), shelf.material)
+      brace.position.set(SIDE - 0.24, 1.69, -2.5 + sz)
+      brace.rotation.z = 0.5
+      scene.add(brace)
+    }
+
+    const crackTex = toTex(makeCrackCanvas())
+    const stainTex = toTex(makeStainCanvas())
+    texAssets.push(crackTex, stainTex)
+    const decalMat = (tex, op) => new THREE.MeshStandardMaterial({
+      map: tex, transparent: true, opacity: op, roughness: 1, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+    })
+    const crackMat = decalMat(crackTex, 0.6)
+    const stainMat = decalMat(stainTex, 0.6)
+    const addDecal = (mesh, mat, px, py, pz, ry, sx, sy, sz) => {
+      const dg = new DecalGeometry(mesh, new THREE.Vector3(px, py, pz), new THREE.Euler(0, ry, 0), new THREE.Vector3(sx, sy, sz))
+      scene.add(new THREE.Mesh(dg, mat))
+    }
+    const HALF_PI = Math.PI / 2
+    // ground-level stress cracks on both alley faces
+    addDecal(L1, crackMat, -2.66, 0.6, -2.8, HALF_PI, 0.7, 2.0, 0.5)
+    addDecal(L2a, crackMat, -2.66, 0.5, 4.8, HALF_PI, 0.55, 1.6, 0.5)
+    addDecal(L5, crackMat, -2.66, 0.7, 12.2, HALF_PI, 0.6, 1.8, 0.5)
+    addDecal(R2, crackMat, 2.66, 0.55, 7.2, -HALF_PI, 0.6, 1.5, 0.5)
+    addDecal(R4, crackMat, 2.66, 0.6, 15.2, -HALF_PI, 0.65, 1.7, 0.5)
+    // limewash drip streaks below windows
+    addDecal(R1a, stainMat, 2.66, 5.3, -8.5, -HALF_PI, 0.5, 1.6, 0.5)
+    addDecal(L1, stainMat, -2.66, 5.9, -2.5, HALF_PI, 0.5, 1.4, 0.5)
   }
 
   // ---------- bell tower ----------
@@ -769,7 +1155,7 @@ export function useCycladesScene(containerRef) {
     // stepped body (narrowing courses)
     T(new THREE.BoxGeometry(2.6, 4.4, 2.6, 4, 6, 4).translate(0, 2.2, 0))
     T(new THREE.BoxGeometry(2.9, 0.5, 2.9, 4, 2, 4).translate(0, 4.65, 0))
-    T(new THREE.BoxGeometry(2.2, 3.6, 2.2, 4, 5, 4).translate(0, 6.8, 0))
+    const tier = T(new THREE.BoxGeometry(2.2, 3.6, 2.2, 4, 5, 4).translate(0, 6.8, 0))
     T(new THREE.BoxGeometry(2.4, 0.45, 2.4, 4, 2, 4).translate(0, 8.9, 0))
     T(new THREE.BoxGeometry(1.9, 0.3, 1.9).translate(0, 9.25, 0))
     // cross
@@ -797,12 +1183,36 @@ export function useCycladesScene(containerRef) {
     holePath.absarc(0, 0.9, 0.7, 0, Math.PI, false)
     holePath.closePath()
     frameShape.holes.push(holePath)
-    const recess = new THREE.Mesh(new THREE.ShapeGeometry(recessShape), new THREE.MeshStandardMaterial({ color: 0x121216, roughness: 0.95 }))
-    recess.position.set(0, 6.05, 1.12)
-    g.add(recess)
-    const archFrame = new THREE.Mesh(new THREE.ShapeGeometry(frameShape), new THREE.MeshStandardMaterial({ color: 0xece8dd, roughness: 0.8 }))
-    archFrame.position.set(0, 6.05, 1.14)
+    // real through-cut arch (CSG): the bells now read against the sky from both sides
+    {
+      const cutGeo = new THREE.ExtrudeGeometry(recessShape, { depth: 3, bevelEnabled: false, curveSegments: 18 })
+      cutGeo.translate(0, 0, -1.5)
+      const towerBrush = new Brush(tier.geometry)
+      towerBrush.updateMatrixWorld()
+      const archBrush = new Brush(cutGeo)
+      archBrush.position.set(0, 6.0, 0)
+      archBrush.updateMatrixWorld()
+      const evTower = new Evaluator()
+      evTower.useGroups = false
+      const towerCut = evTower.evaluate(towerBrush, archBrush, SUBTRACTION)
+      tier.geometry.dispose()
+      tier.geometry = towerCut.geometry
+      tier.geometry.computeVertexNormals()
+    }
+    const frameMatT = new THREE.MeshStandardMaterial({ color: 0xece8dd, roughness: 0.8, side: THREE.DoubleSide })
+    const archFrame = new THREE.Mesh(new THREE.ShapeGeometry(frameShape), frameMatT)
+    archFrame.position.set(0, 6.05, 1.135)
     g.add(archFrame)
+    const archFrame2 = new THREE.Mesh(new THREE.ShapeGeometry(frameShape), frameMatT)
+    archFrame2.position.set(0, 6.05, -1.135)
+    g.add(archFrame2)
+    // stone sill under the opening on both faces
+    for (const sz of [1.16, -1.16]) {
+      const sill = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.09, 0.16), frameMatT)
+      sill.position.set(0, 6.0, sz)
+      sill.castShadow = true
+      g.add(sill)
+    }
     // small niche on the base course (alley side, -x)
     T(new THREE.BoxGeometry(0.12, 0.9, 0.7).translate(-1.31, 2.0, 0.8), darkMat)
 
@@ -1565,7 +1975,7 @@ export function useCycladesScene(containerRef) {
     )
     {
       const pos = patch.geometry.attributes.position
-      for (let i = 0; i < pos.count; i++) pos.setZ(i, pos.getZ(i) + (Math.random() - 0.5) * 0.08)
+      for (let i = 0; i < pos.count; i++) pos.setZ(i, pos.getZ(i) + (Math.random() - 0.5) * 0.03)
       patch.geometry.computeVertexNormals()
     }
     patch.position.set(SIDE - 0.03, 2.6, -1.2)
@@ -1770,6 +2180,189 @@ export function useCycladesScene(containerRef) {
       addPotBougain(2.0, 26.5, 1)
     }
 
+    // laundry line crossing the alley: sagging rope + swaying sheets/towels
+    {
+      const ropeMat = new THREE.MeshStandardMaterial({ color: 0x9a8a6a, roughness: 0.9 })
+      const sag = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-SIDE + 0.08, 3.35, 7.2),
+        new THREE.Vector3(0, 3.02, 7.4),
+        new THREE.Vector3(SIDE - 0.08, 3.32, 7.6)
+      ])
+      const rope = new THREE.Mesh(new THREE.TubeGeometry(sag, 20, 0.014, 6, false), ropeMat)
+      rope.castShadow = true
+      scene.add(rope)
+      for (const [ax, ay, az] of [[-SIDE + 0.03, 3.35, 7.2], [SIDE - 0.03, 3.32, 7.6]]) {
+        const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.14, 6), ironMat)
+        pin.rotation.z = Math.PI / 2
+        pin.position.set(ax, ay, az)
+        scene.add(pin)
+      }
+      const clothMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, side: THREE.DoubleSide })
+      addSway(clothMat)
+      const cloths = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), clothMat, 6)
+      const dl = new THREE.Object3D()
+      const cl = new THREE.Color()
+      const palette = [0xf6f4ec, 0x3f7fb8, 0xf6f4ec, 0xd85a5a, 0xf6f4ec, 0x6fae7a]
+      for (let i = 0; i < 6; i++) {
+        const t = 0.12 + (i / 5) * 0.76
+        const p = sag.getPointAt(t)
+        const w = 0.34 + Math.random() * 0.16
+        const hgt = i % 2 === 0 ? 0.46 : 0.85
+        dl.position.set(p.x, p.y - hgt / 2 - 0.02, p.z)
+        dl.rotation.set(0, 0.18 + Math.random() * 0.2, 0)
+        dl.scale.set(w, hgt, 1)
+        dl.updateMatrix()
+        cloths.setMatrixAt(i, dl.matrix)
+        cl.setHex(palette[i])
+        cloths.setColorAt(i, cl)
+      }
+      cloths.count = 6
+      cloths.instanceMatrix.needsUpdate = true
+      if (cloths.instanceColor) cloths.instanceColor.needsUpdate = true
+      cloths.castShadow = true
+      scene.add(cloths)
+    }
+
+    // bicycle parked by the bench
+    {
+      const bike = new THREE.Group()
+      const paint = new THREE.MeshStandardMaterial({ color: 0x3f6f8a, roughness: 0.45, metalness: 0.3 })
+      const steel = new THREE.MeshStandardMaterial({ color: 0x9aa0a4, roughness: 0.4, metalness: 0.7, side: THREE.DoubleSide })
+      const tireMat = new THREE.MeshStandardMaterial({ color: 0x23252a, roughness: 0.9 })
+      for (const wx of [-0.55, 0.55]) {
+        const wt = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.028, 8, 24), tireMat)
+        wt.rotation.y = Math.PI / 2
+        wt.position.set(wx, 0.32, 0)
+        bike.add(wt)
+        const disc = new THREE.Mesh(new THREE.CircleGeometry(0.3, 12), steel)
+        disc.rotation.y = Math.PI / 2
+        disc.position.set(wx, 0.32, 0)
+        bike.add(disc)
+      }
+      const tube = (a, b, r) => {
+        const dir = new THREE.Vector3().subVectors(b, a)
+        const len = dir.length()
+        const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 6), paint)
+        m.position.copy(a).addScaledVector(dir, 0.5)
+        m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize())
+        bike.add(m)
+        return m
+      }
+      const P = (x, y) => new THREE.Vector3(x, y, 0)
+      tube(P(-0.55, 0.32), P(-0.12, 0.78), 0.02)
+      tube(P(-0.12, 0.78), P(-0.02, 0.32), 0.02)
+      tube(P(-0.12, 0.78), P(0.32, 0.72), 0.018)
+      tube(P(0.32, 0.72), P(0.55, 0.32), 0.018)
+      tube(P(-0.02, 0.32), P(0.32, 0.72), 0.02)
+      tube(P(-0.02, 0.32), P(0.55, 0.32), 0.016)
+      tube(P(0.32, 0.72), P(0.34, 0.86), 0.016)
+      const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.05, 0.12), tireMat)
+      saddle.position.set(-0.14, 0.84, 0)
+      bike.add(saddle)
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.34, 6), steel)
+      bar.rotation.x = Math.PI / 2
+      bar.position.set(0.34, 0.86, 0)
+      bike.add(bar)
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.012, 6, 14), steel)
+      ring.rotation.y = Math.PI / 2
+      ring.position.set(-0.02, 0.32, 0)
+      bike.add(ring)
+      const basket = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.11, 0.09, 0.14, 10, 1, true),
+        new THREE.MeshStandardMaterial({ color: 0xb08a5a, roughness: 0.9, side: THREE.DoubleSide })
+      )
+      basket.position.set(0.42, 0.68, 0)
+      bike.add(basket)
+      bike.position.set(SIDE - 0.72, 0, -6.2)
+      bike.rotation.y = 0.12
+      bike.traverse((o) => { if (o.isMesh) o.castShadow = true })
+      scene.add(bike)
+    }
+
+    // brass knocker on the wooden double door
+    const knocker = new THREE.Mesh(
+      new THREE.TorusGeometry(0.07, 0.014, 8, 16),
+      new THREE.MeshStandardMaterial({ color: 0xc8b050, metalness: 0.8, roughness: 0.35 })
+    )
+    knocker.rotation.y = Math.PI / 2
+    knocker.position.set(SIDE - 0.16, 1.75, 2.72)
+    knocker.castShadow = true
+    scene.add(knocker)
+
+    // terracotta pots on the window sills
+    addPottedTree(-SIDE + 0.24, 4.65, -2.5, 0.32)
+    addPottedTree(-SIDE + 0.24, 6.25, -7.5, 0.3)
+    addPottedTree(SIDE - 0.24, 4.45, -8.5, 0.3)
+
+    // drainpipe hugging the left wall
+    {
+      const pipeMat = new THREE.MeshStandardMaterial({ color: 0x6a7076, roughness: 0.5, metalness: 0.5 })
+      const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 8.2, 10), pipeMat)
+      pipe.position.set(-SIDE + 0.09, 4.1, -0.7)
+      pipe.castShadow = true
+      scene.add(pipe)
+      for (const py of [0.6, 2.8, 5.0, 7.2]) {
+        const collar = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.02, 6, 12), pipeMat)
+        collar.rotation.x = Math.PI / 2
+        collar.position.set(-SIDE + 0.09, py, -0.7)
+        scene.add(collar)
+      }
+      const elbow = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.3), pipeMat)
+      elbow.position.set(-SIDE + 0.09, 0.12, -0.55)
+      scene.add(elbow)
+    }
+
+    // taverna sign board over the blue gate
+    {
+      const signTex = toTex(makeSignCanvas())
+      texAssets.push(signTex)
+      const board = new THREE.Mesh(
+        new THREE.BoxGeometry(0.06, 0.55, 1.1),
+        new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.85 })
+      )
+      board.position.set(-SIDE + 0.1, 3.75, 3.0)
+      board.castShadow = true
+      scene.add(board)
+      const face = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.0, 0.48),
+        new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.8 })
+      )
+      face.rotation.y = Math.PI / 2
+      face.position.set(-SIDE + 0.14, 3.75, 3.0)
+      scene.add(face)
+      for (const rz of [-0.42, 0.42]) {
+        const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.3, 6), ironMat)
+        rod.rotation.z = Math.PI / 2
+        rod.position.set(-SIDE + 0.16, 4.06, 3.0 + rz)
+        scene.add(rod)
+        const drop = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.16, 6), ironMat)
+        drop.position.set(-SIDE + 0.28, 3.97, 3.0 + rz)
+        scene.add(drop)
+      }
+    }
+
+    // coiled mooring rope + bucket by the bench
+    {
+      const ropeMat = new THREE.MeshStandardMaterial({ color: 0xb09868, roughness: 0.95 })
+      const coil = new THREE.Group()
+      for (let i = 0; i < 4; i++) {
+        const t = new THREE.Mesh(new THREE.TorusGeometry(0.17 - i * 0.015, 0.028, 6, 16), ropeMat)
+        t.rotation.x = Math.PI / 2
+        t.position.y = 0.03 + i * 0.052
+        t.scale.setScalar(1 - i * 0.06)
+        coil.add(t)
+      }
+      coil.position.set(SIDE - 0.75, 0, -1.3)
+      coil.traverse((o) => { o.castShadow = true })
+      scene.add(coil)
+      const bucket = new THREE.Mesh(new THREE.LatheGeometry([
+        new THREE.Vector2(0.06, 0), new THREE.Vector2(0.11, 0.01), new THREE.Vector2(0.13, 0.18), new THREE.Vector2(0.14, 0.2)
+      ], 12), new THREE.MeshStandardMaterial({ color: 0x7a8a94, roughness: 0.5, metalness: 0.4, side: THREE.DoubleSide }))
+      bucket.position.set(SIDE - 1.05, 0, -1.35)
+      bucket.castShadow = true
+      scene.add(bucket)
+    }
+
   }
 
   // ---------- courtyard beyond the gap ----------
@@ -1842,6 +2435,39 @@ export function useCycladesScene(containerRef) {
     addChair(0.7, -17.6, Math.PI - 0.4)
     addChair(-0.6, -18.4, Math.PI + 0.3)
     addChair(0.3, -19.0, Math.PI)
+
+    // marble bistro table with coffee cups between the chairs
+    {
+      const marble = new THREE.MeshStandardMaterial({ color: 0xf2efe8, roughness: 0.5 })
+      const ironBlack = new THREE.MeshStandardMaterial({ color: 0x4a4c50, roughness: 0.5, metalness: 0.5 })
+      const top = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.045, 20), marble)
+      top.position.set(0.15, 0.72, -18.0)
+      top.castShadow = true
+      scene.add(top)
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.05, 0.7, 8), ironBlack)
+      leg.position.set(0.15, 0.36, -18.0)
+      scene.add(leg)
+      const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.03, 14), ironBlack)
+      foot.position.set(0.15, 0.015, -18.0)
+      scene.add(foot)
+      const cupMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 })
+      const cupGeo = new THREE.LatheGeometry([
+        new THREE.Vector2(0.012, 0), new THREE.Vector2(0.03, 0.002), new THREE.Vector2(0.034, 0.045),
+        new THREE.Vector2(0.03, 0.048), new THREE.Vector2(0.026, 0.006), new THREE.Vector2(0.012, 0.004)
+      ], 12)
+      const coffeeMat = new THREE.MeshStandardMaterial({ color: 0x3a2416, roughness: 0.2 })
+      for (const [cx, cz, ry] of [[0.05, -17.9, 0.4], [0.24, -18.1, -0.8]]) {
+        const cup = new THREE.Mesh(cupGeo, cupMat)
+        cup.position.set(cx, 0.745, cz)
+        cup.rotation.y = ry
+        cup.castShadow = true
+        scene.add(cup)
+        const coffee = new THREE.Mesh(new THREE.CircleGeometry(0.026, 12), coffeeMat)
+        coffee.rotation.x = -Math.PI / 2
+        coffee.position.set(cx, 0.793, cz)
+        scene.add(coffee)
+      }
+    }
 
     // potted plant in the courtyard corner
     const terraTex = toTex(makeTerracottaCanvas())
@@ -1917,79 +2543,198 @@ export function useCycladesScene(containerRef) {
   // ---------- fauna: cat + seagulls ----------
 
   function createFauna() {
-    // sleeping cat on the warm stone bench
-    const catMat = new THREE.MeshStandardMaterial({ color: 0xd8a05a, roughness: 0.9 })
-    const catDark = new THREE.MeshStandardMaterial({ color: 0x8a6a44, roughness: 0.9 })
-    const cg = new THREE.Group()
-    // loaf body
-    const body = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), catMat)
-    body.scale.set(1.5, 0.8, 1.1)
-    body.position.y = 0.1
-    cg.add(body)
-    // head tucked at the front
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), catMat)
-    head.position.set(0.24, 0.14, 0.02)
-    cg.add(head)
-    const ear = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.06, 5), catDark)
-    ear.position.set(0.3, 0.23, -0.02)
-    cg.add(ear)
-    const ear2 = ear.clone()
-    ear2.position.set(0.19, 0.24, 0.06)
-    cg.add(ear2)
-    // tail wrapped around the front
-    const tail = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.028, 6, 12, Math.PI * 1.2), catDark)
-    tail.rotation.x = -Math.PI / 2
-    tail.rotation.z = Math.PI * 0.8
-    tail.position.set(0.08, 0.05, 0.08)
-    cg.add(tail)
-    // tucked paws
-    for (const [lx, lz] of [[0.2, 0.1], [0.05, 0.19]]) {
-      const leg = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), catDark)
-      leg.scale.set(1.4, 0.7, 1)
-      leg.position.set(lx, -0.02, lz)
-      cg.add(leg)
-    }
-    cg.position.set(SIDE - 0.55, 0.48, 1.6)
-    cg.traverse((o) => { o.castShadow = true })
-    scene.add(cg)
-    cat = { group: cg }
+    // ---- cats: loafing mother tabby + kitten on the warm stone bench ----
+    const coatTex = toTex(makeCoatCanvas('#d8a86c', '#96703f'))
+    const kittenTex = toTex(makeCoatCanvas('#cfc0ac', '#948471'))
+    texAssets.push(coatTex, kittenTex)
+    const catDark = new THREE.MeshStandardMaterial({ color: 0x8a6a44, roughness: 0.92 })
+    const kittenDark = new THREE.MeshStandardMaterial({ color: 0x776a5c, roughness: 0.92 })
+    const catPink = new THREE.MeshStandardMaterial({ color: 0xd89a94, roughness: 0.85 })
+    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x241a12, roughness: 0.4 })
 
-    // seagulls: one perched on the bell tower cornice, two circling
-    const birdMat = new THREE.MeshStandardMaterial({ color: 0xf2f2ee, roughness: 0.85 })
-    const wingMat = new THREE.MeshStandardMaterial({ color: 0xd8d8d2, roughness: 0.85, side: THREE.DoubleSide })
+    const buildCat = (coatMat, tailMat, scale) => {
+      const cg = new THREE.Group()
+      // loaf body+neck+head: one lofted chain of elliptical sections, built facing +X
+      const body = new THREE.Mesh(makeLoft([
+        { x: -0.30, cy: 0.10, ry: 0.055, rz: 0.10 },
+        { x: -0.22, cy: 0.115, ry: 0.095, rz: 0.155 },
+        { x: -0.05, cy: 0.115, ry: 0.10, rz: 0.17 },
+        { x: 0.10, cy: 0.125, ry: 0.11, rz: 0.165 },
+        { x: 0.185, cy: 0.135, ry: 0.095, rz: 0.125 },
+        { x: 0.235, cy: 0.17, ry: 0.085, rz: 0.10 },
+        { x: 0.285, cy: 0.205, ry: 0.08, rz: 0.09 },
+        { x: 0.345, cy: 0.19, ry: 0.048, rz: 0.058 }
+      ], 18), coatMat)
+      body.castShadow = true
+      cg.add(body)
+      // tucked front paws (small lofts under the chest)
+      for (const pz of [0.085, -0.085]) {
+        const paw = new THREE.Mesh(makeLoft([
+          { x: 0.16, cy: 0.045, ry: 0.03, rz: 0.038 },
+          { x: 0.22, cy: 0.038, ry: 0.027, rz: 0.034 },
+          { x: 0.30, cy: 0.04, ry: 0.023, rz: 0.028 }
+        ], 10), tailMat)
+        paw.position.set(0, 0, pz)
+        paw.castShadow = true
+        cg.add(paw)
+      }
+      // accent details only: ears, closed eyes, nose
+      const earGeo = new THREE.ConeGeometry(0.035, 0.06, 5)
+      const ear1 = new THREE.Mesh(earGeo, tailMat)
+      ear1.position.set(0.265, 0.285, -0.048)
+      ear1.rotation.set(0.18, 0, -0.14)
+      cg.add(ear1)
+      const ear2 = new THREE.Mesh(earGeo, tailMat)
+      ear2.position.set(0.265, 0.29, 0.055)
+      ear2.rotation.set(-0.18, 0, -0.1)
+      cg.add(ear2)
+      for (const ez of [-0.058, 0.058]) {
+        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.013, 8, 6), eyeMat)
+        eye.scale.set(0.7, 0.45, 1.7)
+        eye.position.set(0.312, 0.215, ez)
+        cg.add(eye)
+      }
+      const nose = new THREE.Mesh(new THREE.SphereGeometry(0.012, 8, 6), catPink)
+      nose.position.set(0.345, 0.185, 0)
+      cg.add(nose)
+      // wrapped tail: lofted taper along the arc around the front, pivoted at the rump
+      const tail = new THREE.Mesh(makeLoft([
+        { x: 0.00, cz: 0.00, cy: 0.06, ry: 0.032, rz: 0.032 },
+        { x: 0.10, cz: 0.095, cy: 0.055, ry: 0.03, rz: 0.03 },
+        { x: 0.28, cz: 0.14, cy: 0.05, ry: 0.027, rz: 0.027 },
+        { x: 0.42, cz: 0.105, cy: 0.048, ry: 0.023, rz: 0.023 },
+        { x: 0.53, cz: 0.02, cy: 0.05, ry: 0.017, rz: 0.017 },
+        { x: 0.575, cz: -0.07, cy: 0.06, ry: 0.01, rz: 0.01 }
+      ], 10), tailMat)
+      tail.castShadow = true
+      const tailPivot = new THREE.Group()
+      tailPivot.position.set(-0.26, 0, 0.13)
+      tailPivot.add(tail)
+      cg.add(tailPivot)
+      cg.scale.setScalar(scale)
+      cg.traverse((o) => { if (o.isMesh) o.castShadow = true })
+      return { group: cg, body, tailPivot, ears: [ear1, ear2] }
+    }
+
+    const mother = buildCat(
+      new THREE.MeshStandardMaterial({ map: coatTex, roughness: 0.94, side: THREE.DoubleSide }),
+      catDark, 1
+    )
+    mother.group.position.set(SIDE - 0.55, 0.455, 1.6)
+    scene.add(mother.group)
+    const kitten = buildCat(
+      new THREE.MeshStandardMaterial({ map: kittenTex, roughness: 0.95, side: THREE.DoubleSide }),
+      kittenDark, 0.52
+    )
+    kitten.group.position.set(SIDE - 0.55, 0.48, 2.3)
+    kitten.group.rotation.y = Math.PI / 2
+    scene.add(kitten.group)
+    cat = {
+      group: mother.group, body: mother.body, tailPivot: mother.tailPivot, ears: mother.ears,
+      kBody: kitten.body, kTail: kitten.tailPivot
+    }
+
+    // stone food saucer by the bench
+    const saucer = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.02, 0.02), new THREE.Vector2(0.09, 0.015), new THREE.Vector2(0.11, 0.022),
+      new THREE.Vector2(0.105, 0.005), new THREE.Vector2(0.085, 0.0), new THREE.Vector2(0.02, 0.002)
+    ], 14), new THREE.MeshStandardMaterial({ color: 0x8fa8b8, roughness: 0.4, metalness: 0.15 }))
+    saucer.position.set(SIDE - 1.05, 0.0, 1.9)
+    saucer.castShadow = true
+    scene.add(saucer)
+
+    // ---- seagulls: lofted body+neck+head, extruded feathered wings, legs ----
+    const gullMat = new THREE.MeshStandardMaterial({ color: 0xf4f4f0, roughness: 0.8, side: THREE.DoubleSide })
+    const wingTex = toTex(makeWingCanvas())
+    texAssets.push(wingTex)
+    const wingMat = new THREE.MeshStandardMaterial({ map: wingTex, roughness: 0.8, side: THREE.DoubleSide })
     const beakMat = new THREE.MeshStandardMaterial({ color: 0xd8a030, roughness: 0.6 })
+    const legMat = new THREE.MeshStandardMaterial({ color: 0xc9c2b2, roughness: 0.7 })
+
+    const wingShape = new THREE.Shape()
+    wingShape.moveTo(0, 0.02)
+    wingShape.quadraticCurveTo(0.14, 0.055, 0.27, 0.018)
+    wingShape.lineTo(0.28, -0.006)
+    wingShape.quadraticCurveTo(0.14, -0.02, 0.01, -0.018)
+    wingShape.closePath()
+    const wingGeo = new THREE.ExtrudeGeometry(wingShape, { depth: 0.012, bevelEnabled: false })
+    wingGeo.rotateY(-Math.PI / 2)
+
     const makeBird = (perched, x, y, z) => {
       const b = new THREE.Group()
-      const body = new THREE.Mesh(new THREE.SphereGeometry(0.09, 8, 6), birdMat)
-      body.scale.set(1.5, 1, 1)
+      const body = new THREE.Mesh(makeLoft([
+        { x: -0.17, cy: 0.005, ry: 0.03, rz: 0.045 },
+        { x: -0.10, cy: 0.0, ry: 0.045, rz: 0.062 },
+        { x: 0.0, cy: 0.0, ry: 0.055, rz: 0.068 },
+        { x: 0.075, cy: 0.03, ry: 0.042, rz: 0.046 },
+        { x: 0.125, cy: 0.055, ry: 0.04, rz: 0.042 },
+        { x: 0.17, cy: 0.05, ry: 0.016, rz: 0.019 }
+      ], 14), gullMat)
+      body.castShadow = true
       b.add(body)
-      const beak = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.05, 5), beakMat)
+      // tail fan
+      const tailShape = new THREE.Shape()
+      tailShape.moveTo(0, 0)
+      tailShape.lineTo(-0.09, 0.05)
+      tailShape.lineTo(-0.09, -0.05)
+      tailShape.closePath()
+      const tail = new THREE.Mesh(new THREE.ShapeGeometry(tailShape), gullMat)
+      tail.rotation.x = -Math.PI / 2
+      tail.position.set(-0.16, 0.012, 0)
+      b.add(tail)
+      // beak + eyes (accents)
+      const beak = new THREE.Mesh(new THREE.ConeGeometry(0.013, 0.06, 6), beakMat)
       beak.rotation.z = -Math.PI / 2
-      beak.position.set(0.15, 0.01, 0)
+      beak.position.set(0.205, 0.048, 0)
       b.add(beak)
-      const wingL = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.1, 4, 2), wingMat)
-      wingL.position.set(-0.02, 0.05, -0.05)
-      b.add(wingL)
-      const wingR = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.1, 4, 2), wingMat)
-      wingR.position.set(-0.02, 0.05, 0.05)
+      for (const ez of [0.03, -0.03]) {
+        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.007, 8, 6), eyeMat)
+        eye.position.set(0.148, 0.066, ez)
+        b.add(eye)
+      }
+      // extruded wings at shoulder pivots
+      const wingR = new THREE.Group()
+      wingR.add(new THREE.Mesh(wingGeo, wingMat))
+      wingR.position.set(-0.01, 0.045, 0.04)
       b.add(wingR)
+      const wingL = new THREE.Group()
+      const wL = new THREE.Mesh(wingGeo, wingMat)
+      wL.scale.z = -1
+      wingL.add(wL)
+      wingL.position.set(-0.01, 0.045, -0.04)
+      b.add(wingL)
+      // legs + webbed feet (built facing +X, legs array per gait convention)
+      const legs = []
+      for (const lz of [0.026, -0.026]) {
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.07, 5), legMat)
+        leg.position.set(-0.01, -0.072, lz)
+        b.add(leg)
+        const foot = new THREE.Mesh(new THREE.PlaneGeometry(0.045, 0.03), legMat)
+        foot.material = new THREE.MeshStandardMaterial({ color: 0xd8b878, roughness: 0.7, side: THREE.DoubleSide })
+        foot.rotation.x = -Math.PI / 2
+        foot.position.set(0.012, -0.105, lz)
+        b.add(foot)
+        legs.push(leg)
+      }
+      b.traverse((o) => { if (o.isMesh) o.castShadow = true })
       if (perched) {
         b.scale.setScalar(1.4)
         b.position.set(x, y, z)
         b.rotation.y = Math.random() * Math.PI * 2
-        b.traverse((o) => { o.castShadow = true })
         scene.add(b)
-        return { group: b, mode: 'perched', wingL, wingR, phase: Math.random() * 6 }
+        return { group: b, mode: 'perched', wingL, wingR, legs, phase: Math.random() * 6 }
       }
       scene.add(b)
       return {
-        group: b, mode: 'circle', wingL, wingR,
+        group: b, mode: 'circle', wingL, wingR, legs,
         radius: 14 + Math.random() * 10, height: 16 + Math.random() * 8,
         speed: 0.25 + Math.random() * 0.15, phase: Math.random() * Math.PI * 2
       }
     }
     birds = [
-      makeBird(true, 2.4, 9.45, -3.7),
+      makeBird(true, 2.4, 9.55, -3.7),       // bell tower coping
+      makeBird(true, -0.4, 1.1, -19.85),     // cliff balustrade rail
+      makeBird(false),
       makeBird(false),
       makeBird(false)
     ]
@@ -2001,20 +2746,33 @@ export function useCycladesScene(containerRef) {
       const next = a + b.speed * delta
       b.group.position.set(Math.cos(a) * b.radius, b.height + Math.sin(elapsed * 0.8 + b.phase) * 1.2, Math.sin(a) * b.radius)
       b.group.rotation.y = -(next + Math.PI / 2)
-      const flap = Math.sin(elapsed * 9 + b.phase) * 0.7
-      b.wingL.rotation.z = flap
-      b.wingR.rotation.z = -flap
+      b.group.rotation.z = 0.22 * Math.sin(a * 0.5 + b.phase)
+      const raw = Math.sin(elapsed * 8 + b.phase)
+      const flap = raw * 0.7 * (raw > 0.55 ? 0.22 : 1)
+      b.wingL.rotation.x = flap
+      b.wingR.rotation.x = -flap
     } else {
-      const flap = Math.sin(elapsed * 2 + b.phase) * 0.15
-      b.wingL.rotation.z = flap
-      b.wingR.rotation.z = -flap
+      const flutter = Math.sin(elapsed * 0.4 + b.phase) > 0.88 ? 0.5 : 0.04
+      const flap = Math.sin(elapsed * 2.2 + b.phase) * flutter
+      b.wingL.rotation.x = flap
+      b.wingR.rotation.x = -flap
+      b.group.rotation.y += Math.sin(elapsed * 0.13 + b.phase) * 0.0012
     }
   }
 
   function updateCat(c, elapsed) {
-    const s = 1 + Math.sin(elapsed * 1.4) * 0.02
-    c.group.scale.set(s, s, s)
+    const br = 1 + Math.sin(elapsed * 1.4) * 0.022
+    c.body.scale.set(1, br, br)
     c.group.rotation.y = Math.sin(elapsed * 0.1) * 0.05
+    c.tailPivot.rotation.z = -0.1 + Math.sin(elapsed * 1.1) * 0.1
+    const twitch = Math.sin(elapsed * 0.37) > 0.94 ? 0.3 : 0.05
+    c.ears[0].rotation.z = -0.14 + Math.sin(elapsed * 2.4) * twitch
+    c.ears[1].rotation.z = -0.1 - Math.sin(elapsed * 2.1 + 1) * twitch
+    if (c.kBody) {
+      const kbr = 1 + Math.sin(elapsed * 1.9 + 2) * 0.03
+      c.kBody.scale.set(1, kbr, kbr)
+      c.kTail.rotation.z = Math.sin(elapsed * 1.6 + 2) * 0.16
+    }
   }
 
   function dispose() {
