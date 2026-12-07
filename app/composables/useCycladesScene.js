@@ -1,16 +1,24 @@
 import * as THREE from 'three'
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { LoftGeometry } from 'three/addons/geometries/LoftGeometry.js'
-import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js'
-import { Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg'
 import { createNoise2D } from 'simplex-noise'
-import { useCameraMove } from './useCameraMove'
-import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
-// ---------- alley layout constants ----------
-// alley runs along Z, centered on x=0. walls face at x=±SIDE. z: -16 (far/courtyard) .. +16 (near/entrance)
-const SIDE = 2.6      // half alley width
-const AL = 32         // alley length
+// ---------- layout constants ----------
+// FPS walkthrough: the village is designed to be walked, not looked at from one spot.
+// street spine runs along Z (x = 0): z = 34 (village entrance) .. z = -19.5 (cliff edge / sea)
+const SIDE = 2.7          // half street width
+const EYE = 1.66          // eye height
+const RADIUS = 0.32       // player collision radius
+const WALK_SPEED = 3.4
+const RUN_SPEED = 6.4
+
+// walkable union of rects [x1, x2, z1, z2] — movement is clamped to this set
+const WALK_RECTS = [
+  [-SIDE, SIDE, -19.5, 34],      // main street
+  [-6.5, SIDE, -7.5, 1.5],       // bell tower plaza (bulges west)
+  [SIDE, 7.4, -3.2, -0.8],       // right alley
+  [7.4, 13.2, -8, 2.5],          // sea terrace (cliff top, east)
+  [-7.0, -SIDE, 4.8, 7.8]        // left alley dead end (blue door)
+]
 
 // ---------- canvas texture helpers ----------
 
@@ -36,6 +44,14 @@ function makeRadialTexture(size, stops) {
 function toTex(canvas) {
   const t = new THREE.CanvasTexture(canvas)
   t.colorSpace = THREE.SRGBColorSpace
+  t.anisotropy = 8
+  return t
+}
+
+// linear-space texture (normal maps must stay NoColorSpace)
+function toTexLinear(canvas) {
+  const t = new THREE.CanvasTexture(canvas)
+  t.colorSpace = THREE.NoColorSpace
   t.anisotropy = 8
   return t
 }
@@ -68,14 +84,6 @@ function makeFbm(seed, octaves = 4) {
     }
     return v / norm
   }
-}
-
-// linear-space texture (normal maps must stay NoColorSpace)
-function toTexLinear(canvas) {
-  const t = new THREE.CanvasTexture(canvas)
-  t.colorSpace = THREE.NoColorSpace
-  t.anisotropy = 8
-  return t
 }
 
 // Sobel height->normal (OpenGL +Y up), luminance of src canvas used as height
@@ -125,7 +133,6 @@ function makeTileNormalTex(seed, S = 256, strength = 1.8, repeat = 3) {
   const d = img.data
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
-      // wrap-safe noise via 2D torus embedding
       const a = (x / S) * Math.PI * 2, b = (y / S) * Math.PI * 2
       const v = fbm(Math.cos(a) * 3 + Math.cos(b) * 0.7, Math.sin(a) * 3 + Math.sin(b) * 0.7)
       const g = (v * 0.5 + 0.5) * 255
@@ -157,34 +164,6 @@ function makeLoft(sections, seg = 14) {
   return g
 }
 
-// ---------- animal + decal canvases ----------
-
-// orange tabby / grey coat: base, stripes along the body, speckle
-function makeCoatCanvas(base, stripe, S = 256) {
-  const c = document.createElement('canvas')
-  c.width = c.height = S
-  const ctx = c.getContext('2d')
-  const g = ctx.createLinearGradient(0, 0, 0, S)
-  g.addColorStop(0, base)
-  g.addColorStop(1, stripe)
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, S, S)
-  ctx.strokeStyle = 'rgba(0,0,0,0.15)'
-  for (let i = 0; i < 14; i++) {
-    const y = Math.random() * S
-    ctx.lineWidth = 3 + Math.random() * 6
-    ctx.beginPath()
-    ctx.moveTo(-10, y)
-    ctx.bezierCurveTo(S * 0.3, y - 14 - Math.random() * 10, S * 0.7, y + 10 + Math.random() * 12, S + 10, y - 6)
-    ctx.stroke()
-  }
-  for (let i = 0; i < 2600; i++) {
-    ctx.fillStyle = Math.random() < 0.5 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'
-    ctx.fillRect(Math.random() * S, Math.random() * S, 1.5, 1.5)
-  }
-  return c
-}
-
 // gull wing: white base, grey coverts, black primaries with feather separations
 function makeWingCanvas(S = 256) {
   const c = document.createElement('canvas')
@@ -214,59 +193,6 @@ function makeWingCanvas(S = 256) {
     ctx.moveTo(0, y)
     ctx.quadraticCurveTo(S * 0.3, y + 8, S * 0.55, y)
     ctx.stroke()
-  }
-  return c
-}
-
-// branching plaster crack (transparent bg)
-function makeCrackCanvas(S = 256) {
-  const c = document.createElement('canvas')
-  c.width = c.height = S
-  const ctx = c.getContext('2d')
-  const branch = (x, y, ang, len, w) => {
-    if (len < 6 || w < 0.4) return
-    ctx.strokeStyle = `rgba(40,36,30,${0.14 + Math.random() * 0.1})`
-    ctx.lineWidth = w
-    const nx = x + Math.cos(ang) * len
-    const ny = y + Math.sin(ang) * len
-    ctx.beginPath()
-    ctx.moveTo(x, y)
-    ctx.lineTo(nx, ny)
-    ctx.stroke()
-    ctx.strokeStyle = 'rgba(255,255,255,0.12)'
-    ctx.lineWidth = Math.max(0.4, w * 0.5)
-    ctx.beginPath()
-    ctx.moveTo(x + 1, y - 1)
-    ctx.lineTo(nx + 1, ny - 1)
-    ctx.stroke()
-    branch(nx, ny, ang + (Math.random() - 0.5) * 0.9, len * 0.72, w * 0.72)
-    if (Math.random() < 0.5) branch(nx, ny, ang + (Math.random() - 0.5) * 2, len * 0.5, w * 0.6)
-  }
-  branch(S * 0.5, 4, Math.PI / 2 + (Math.random() - 0.5) * 0.6, S * 0.24, 1.4)
-  branch(S * 0.3, S * 0.15, Math.PI / 2 + (Math.random() - 0.5) * 0.8, S * 0.18, 1)
-  branch(S * 0.7, S * 0.3, Math.PI / 2 + (Math.random() - 0.5) * 0.5, S * 0.16, 1)
-  return c
-}
-
-// white bird-droppings / limewash drip streaks (transparent bg)
-function makeStainCanvas(S = 256) {
-  const c = document.createElement('canvas')
-  c.width = c.height = S
-  const ctx = c.getContext('2d')
-  for (let i = 0; i < 26; i++) {
-    const x = Math.random() * S
-    const len = S * (0.2 + Math.random() * 0.6)
-    const w = 2 + Math.random() * 7
-    const g = ctx.createLinearGradient(0, 0, 0, len)
-    g.addColorStop(0, 'rgba(252,250,244,0.6)')
-    g.addColorStop(0.75, 'rgba(250,247,240,0.35)')
-    g.addColorStop(1, 'rgba(250,247,240,0)')
-    ctx.fillStyle = g
-    ctx.fillRect(x, 0, w, len)
-    ctx.beginPath()
-    ctx.arc(x + w / 2, len * 0.9, w * 1.4, 0, Math.PI * 2)
-    ctx.fillStyle = 'rgba(252,250,244,0.35)'
-    ctx.fill()
   }
   return c
 }
@@ -330,14 +256,13 @@ function makeFoamCanvas(S = 256) {
 
 // ---------- whitewash plaster textures ----------
 
-// limewash wall: mottled white, drip streaks, base grime, hand-darkening
+// limewash wall: mottled white, drip streaks, base grime
 function makePlasterCanvas(S = 1024) {
   const c = document.createElement('canvas')
   c.width = c.height = S
   const ctx = c.getContext('2d')
   ctx.fillStyle = '#f4f1ea'
   ctx.fillRect(0, 0, S, S)
-  // large soft patches (uneven lime application)
   for (let i = 0; i < 60; i++) {
     const x = Math.random() * S, y = Math.random() * S
     const r = 30 + Math.random() * 110
@@ -348,7 +273,6 @@ function makePlasterCanvas(S = 1024) {
     ctx.fillStyle = g
     ctx.fillRect(x - r, y - r, r * 2, r * 2)
   }
-  // lime streaks dripping downward
   for (let i = 0; i < 40; i++) {
     const x = Math.random() * S
     const y0 = Math.random() * S * 0.8
@@ -360,14 +284,12 @@ function makePlasterCanvas(S = 1024) {
     ctx.fillStyle = g
     ctx.fillRect(x, y0, w, len)
   }
-  // fine grain
   for (let i = 0; i < 5000; i++) {
     ctx.fillStyle = Math.random() < 0.5
       ? `rgba(255,255,255,${0.05 + Math.random() * 0.08})`
       : `rgba(120,112,96,${0.03 + Math.random() * 0.06})`
     ctx.fillRect(Math.random() * S, Math.random() * S, 1 + Math.random(), 1 + Math.random())
   }
-  // organic fBm mottling (lime application unevenness beyond random blobs)
   {
     const fbm = makeFbm(42, 5)
     const img = ctx.getImageData(0, 0, S, S)
@@ -383,13 +305,11 @@ function makePlasterCanvas(S = 1024) {
     }
     ctx.putImageData(img, 0, 0)
   }
-  // base grime (darker near the ground / hand-touch height)
   const gB = ctx.createLinearGradient(0, S, 0, S - S * 0.16)
   gB.addColorStop(0, 'rgba(96,88,70,0.30)')
   gB.addColorStop(1, 'rgba(96,88,70,0)')
   ctx.fillStyle = gB
   ctx.fillRect(0, S - S * 0.16, S, S * 0.16)
-  // soft sun-bleach at the top
   const gT = ctx.createLinearGradient(0, 0, 0, S * 0.12)
   gT.addColorStop(0, 'rgba(255,255,255,0.5)')
   gT.addColorStop(1, 'rgba(255,255,255,0)')
@@ -428,14 +348,13 @@ function makeMortarCanvas(S = 1024) {
   const ctx = c.getContext('2d')
   ctx.fillStyle = '#ece6d4'
   ctx.fillRect(0, 0, S, S)
-  // grout shadows between stones (irregular web)
-  ctx.strokeStyle = 'rgba(120,112,96,0.35)'
-  ctx.lineWidth = 3
+  ctx.strokeStyle = 'rgba(120,112,96,0.2)'
+  ctx.lineWidth = 2
   for (let i = 0; i < 220; i++) {
     const x = Math.random() * S, y = Math.random() * S
     ctx.beginPath()
     ctx.moveTo(x, y)
-    ctx.lineTo(x + (Math.random() - 0.5) * 90, y + (Math.random() - 0.5) * 90)
+    ctx.lineTo(x + (Math.random() - 0.5) * 55, y + (Math.random() - 0.5) * 55)
     ctx.stroke()
   }
   for (let i = 0; i < 900; i++) {
@@ -455,7 +374,6 @@ function makeWoodCanvas(base, S = 256) {
   const ctx = c.getContext('2d')
   ctx.fillStyle = base
   ctx.fillRect(0, 0, S, S)
-  // grain lines
   for (let i = 0; i < 40; i++) {
     const y = Math.random() * S
     const g = ctx.createLinearGradient(0, y, 0, y + 8)
@@ -465,7 +383,6 @@ function makeWoodCanvas(base, S = 256) {
     ctx.fillStyle = g
     ctx.fillRect(0, y, S, 8)
   }
-  // knots
   for (let i = 0; i < 12; i++) {
     const x = Math.random() * S, y = Math.random() * S
     ctx.strokeStyle = `rgba(0,0,0,${0.12 + Math.random() * 0.1})`
@@ -474,57 +391,11 @@ function makeWoodCanvas(base, S = 256) {
     ctx.ellipse(x, y, 2 + Math.random() * 5, 1 + Math.random() * 3, Math.random(), 0, Math.PI * 2)
     ctx.stroke()
   }
-  // aged patina (darker at the bottom)
   const g = ctx.createLinearGradient(0, 0, 0, S)
   g.addColorStop(0, 'rgba(255,255,255,0.08)')
   g.addColorStop(1, 'rgba(30,18,10,0.45)')
   ctx.fillStyle = g
   ctx.fillRect(0, 0, S, S)
-  return c
-}
-
-// ---------- exposed volcanic stone patch ----------
-
-function makeStonePatchCanvas(S = 256) {
-  const c = document.createElement('canvas')
-  c.width = c.height = S
-  const ctx = c.getContext('2d')
-  // mortar bedding fills the whole patch; stone blocks are laid in courses over it
-  ctx.fillStyle = '#ddd6c4'
-  ctx.fillRect(0, 0, S, S)
-  const shades = ['#8a8378', '#97907f', '#7c766c', '#a29a8c', '#6f6a60', '#8f887a']
-  let y = -6
-  while (y < S) {
-    const h = 16 + Math.random() * 18
-    let x = -10 - Math.random() * 30
-    while (x < S) {
-      const w = 22 + Math.random() * 38
-      ctx.fillStyle = shades[Math.floor(Math.random() * shades.length)]
-      ctx.beginPath()
-      const pts = 6
-      const bx = x + 2, by = y + 2, bw = w - 4, bh = h - 4
-      for (let k = 0; k <= pts; k++) {
-        const j = 2
-        const corners = [
-          [bx + Math.random() * j, by + Math.random() * j],
-          [bx + bw - Math.random() * j, by + Math.random() * j],
-          [bx + bw - Math.random() * j, by + bh - Math.random() * j],
-          [bx + Math.random() * j, by + bh - Math.random() * j]
-        ]
-        const p = corners[k % 4]
-        if (k === 0) ctx.moveTo(p[0], p[1])
-        else ctx.lineTo(p[0], p[1])
-      }
-      ctx.closePath()
-      ctx.fill()
-      for (let m = 0; m < 26; m++) {
-        ctx.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.16)' : 'rgba(255,255,255,0.12)'
-        ctx.fillRect(bx + Math.random() * bw, by + Math.random() * bh, 1.5, 1.5)
-      }
-      x += w
-    }
-    y += h
-  }
   return c
 }
 
@@ -534,7 +405,6 @@ function makeBractCanvas(S = 64) {
   const c = document.createElement('canvas')
   c.width = c.height = S
   const ctx = c.getContext('2d')
-  // papery magenta bracts (dense, no bold white center)
   for (let i = 0; i < 3; i++) {
     const a = (i / 3) * Math.PI * 2 + Math.random() * 0.7
     const px = S / 2 + Math.cos(a) * S * 0.24
@@ -548,7 +418,6 @@ function makeBractCanvas(S = 64) {
     ctx.ellipse(px, py, S * 0.3, S * 0.22, a, 0, Math.PI * 2)
     ctx.fill()
   }
-  // tiny pale true flower center (subtle)
   ctx.fillStyle = 'rgba(255,235,240,0.5)'
   ctx.beginPath()
   ctx.arc(S / 2, S / 2, S * 0.035, 0, Math.PI * 2)
@@ -596,73 +465,124 @@ function makeTerracottaCanvas(S = 128) {
   return c
 }
 
-// open-water gradient: near (canvas bottom) deep blue -> far/horizon (top) hazy light blue
-function makeSeaCanvas(S = 256) {
+// open-water fBm: deep blue base with brightness variation + white glints
+// (sampled directly + MirroredRepeat so tiling never shows seams or ring artifacts)
+function makeSeaCanvas(S = 512) {
   const c = document.createElement('canvas')
-  c.width = S
-  c.height = S
+  c.width = c.height = S
   const ctx = c.getContext('2d')
-  const g = ctx.createLinearGradient(0, 0, 0, S)
-  g.addColorStop(0, '#8fbdd8')
-  g.addColorStop(0.14, '#2f77b4')
-  g.addColorStop(0.5, '#1560a8')
-  g.addColorStop(1, '#0a3d75')
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, S, S)
-  // faint scattered wave glints
-  for (let i = 0; i < 140; i++) {
+  const fbm = makeFbm(909, 4)
+  const img = ctx.createImageData(S, S)
+  const d = img.data
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const v = fbm(x * 0.014, y * 0.014) * 0.65 + fbm(x * 0.05 + 40, y * 0.05 + 40) * 0.35
+      const k = v * 0.5 + 0.5
+      const i = (y * S + x) * 4
+      d[i] = 10 + k * 34      // R
+      d[i + 1] = 58 + k * 54  // G
+      d[i + 2] = 118 + k * 64 // B
+      d[i + 3] = 255
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  // scattered wave glints
+  for (let i = 0; i < 200; i++) {
     const y = Math.random() * S
     const x = Math.random() * S
-    const w = 3 + Math.random() * 18
-    ctx.fillStyle = `rgba(255,255,255,${0.03 + Math.random() * 0.06})`
+    const w = 3 + Math.random() * 14
+    ctx.fillStyle = `rgba(255,255,255,${0.04 + Math.random() * 0.09})`
     ctx.fillRect(x, y, w, 1)
   }
   return c
 }
 
-// vertical sea backdrop (for the right side alley vista): sky on top, a sharp horizon, sea below
-function makeSeaBackCanvas(S = 512) {
+// flagstone paving: cut slabs in courses with darker grout (subtle, reads as stone at distance)
+function makeFlagstoneCanvas(S = 512) {
   const c = document.createElement('canvas')
-  c.width = S
-  c.height = S
+  c.width = c.height = S
   const ctx = c.getContext('2d')
-  const H = Math.floor(S * 0.5)
-  const sky = ctx.createLinearGradient(0, 0, 0, H)
-  sky.addColorStop(0, '#cfe8f4')
-  sky.addColorStop(1, '#8fc4e0')
-  ctx.fillStyle = sky
-  ctx.fillRect(0, 0, S, H)
-  const sea = ctx.createLinearGradient(0, H, 0, S)
-  sea.addColorStop(0, '#2f77b4')
-  sea.addColorStop(0.5, '#1560a8')
-  sea.addColorStop(1, '#0a3d75')
-  ctx.fillStyle = sea
-  ctx.fillRect(0, H, S, S - H)
-  ctx.fillStyle = 'rgba(255,255,255,0.45)'
-  ctx.fillRect(0, H - 1, S, 2)
-  for (let i = 0; i < 220; i++) {
-    const y = H + Math.random() * (S - H)
-    const x = Math.random() * S
-    const w = 3 + Math.random() * 22
-    ctx.fillStyle = `rgba(255,255,255,${0.03 + Math.random() * 0.08})`
-    ctx.fillRect(x, y, w, 1)
+  ctx.fillStyle = '#c9c1ac'
+  ctx.fillRect(0, 0, S, S)
+  const shades = ['#ddd5c0', '#d6cdb8', '#e2dac6', '#d0c7b2', '#d9d1bd']
+  let y = -8
+  while (y < S) {
+    const h = 26 + Math.random() * 18
+    let x = -14 - Math.random() * 40
+    while (x < S) {
+      const w = 44 + Math.random() * 60
+      ctx.fillStyle = shades[Math.floor(Math.random() * shades.length)]
+      ctx.beginPath()
+      const j = 3
+      const bx = x + 2, by = y + 2, bw = w - 4, bh = h - 4
+      const corners = [
+        [bx + Math.random() * j, by + Math.random() * j],
+        [bx + bw - Math.random() * j, by + Math.random() * j],
+        [bx + bw - Math.random() * j, by + bh - Math.random() * j],
+        [bx + Math.random() * j, by + bh - Math.random() * j]
+      ]
+      ctx.moveTo(corners[0][0], corners[0][1])
+      for (let k = 1; k < 4; k++) ctx.lineTo(corners[k][0], corners[k][1])
+      ctx.closePath()
+      ctx.fill()
+      for (let m = 0; m < 14; m++) {
+        ctx.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.05)'
+        ctx.fillRect(bx + Math.random() * bw, by + Math.random() * bh, 1.5, 1.5)
+      }
+      x += w
+    }
+    y += h
   }
   return c
+}
+
+// rectangular panel with a centered round-top arch opening (extruded, walk-under friendly)
+function archWallGeo(w, h, aw, ah, depth) {
+  const s = new THREE.Shape()
+  s.moveTo(-w / 2, 0)
+  s.lineTo(w / 2, 0)
+  s.lineTo(w / 2, h)
+  s.lineTo(-w / 2, h)
+  s.closePath()
+  const hole = new THREE.Path()
+  const r = aw / 2
+  const cy = ah - r
+  hole.moveTo(r, 0)
+  hole.lineTo(r, cy)
+  hole.absarc(0, cy, r, 0, Math.PI, false)
+  hole.lineTo(-r, 0)
+  hole.closePath()
+  s.holes.push(hole)
+  const g = new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: false, curveSegments: 20 })
+  g.translate(0, 0, -depth / 2)
+  return g
 }
 
 // ---------- scene ----------
 
 export function useCycladesScene(containerRef) {
-  let renderer, scene, camera, orbit, frame, stopCameraMove
-  let disposed = false
+  let renderer, scene, camera, frame, disposed = false
   const texAssets = []
-
+  let swayUniforms = []
   let bells = null
-  let birds = null
-  let cat = null
+  let gulls = null
+  let flames = null
   let seaMapRef = null
   let foamMapRef = null
-  let swayUniforms = []
+
+  // shared materials, built once in init
+  const M = {}
+
+  // FPS controller state
+  const ctrl = {
+    yaw: 0, pitch: -0.02,
+    pos: new THREE.Vector3(0, 0, 30),
+    vel: new THREE.Vector3(),
+    keys: new Set(),
+    drag: false, lx: 0, ly: 0,
+    bob: 0, bobAmp: 0
+  }
+  let cleanupInput = null
 
   function init() {
     if (!containerRef.value) return
@@ -681,54 +601,49 @@ export function useCycladesScene(containerRef) {
 
     scene = new THREE.Scene()
     scene.background = new THREE.Color(0xcfe4f4)
-    scene.fog = new THREE.Fog(0xdcecf7, 40, 200)
+    scene.fog = new THREE.Fog(0xe2edf8, 60, 500)
 
-    // street-level, nearly level camera with a wide lens so the alley walls
-    // converge at ~45° (matching the reference photo's diagonal view)
-    camera = new THREE.PerspectiveCamera(68, width / height, 0.1, 600)
-    camera.position.set(-0.5, 1.6, 11.0)
+    // first-person camera: YXZ euler (yaw around world up, then pitch)
+    camera = new THREE.PerspectiveCamera(72, width / height, 0.1, 600)
+    camera.rotation.order = 'YXZ'
 
-    orbit = new OrbitControls(camera, renderer.domElement)
-    orbit.target.set(-1.1, 1.9, -6.0)
-    orbit.enableDamping = true
-    orbit.dampingFactor = 0.05
-    orbit.minDistance = 1.5
-    orbit.maxDistance = 45
-    orbit.maxPolarAngle = Math.PI / 1.92
-
-    // debug: ?cam=x,y,z,tx,ty,tz overrides the camera for verification
+    // debug: ?pos=x,z,yawDeg overrides the spawn point/facing
     if (typeof window !== 'undefined') {
-      const m = new URLSearchParams(window.location.search).get('cam')
+      const m = new URLSearchParams(window.location.search).get('pos')
       if (m) {
         const p = m.split(',').map(Number)
-        if (p.length === 6 && p.every((n) => Number.isFinite(n))) {
-          camera.position.set(p[0], p[1], p[2])
-          orbit.target.set(p[3], p[4], p[5])
+        if (p.length === 3 && p.every((n) => Number.isFinite(n))) {
+          ctrl.pos.set(p[0], 0, p[1])
+          ctrl.yaw = p[2] * Math.PI / 180
         }
       }
     }
-    stopCameraMove = useCameraMove(camera, orbit, 8)
 
-    // ---- lights: bright midday-afternoon sun from the upper right ----
+    setupInput(renderer.domElement)
+
+    // ---- lights: bright midday-afternoon sun from the upper east ----
     scene.add(new THREE.AmbientLight(0xfff6ea, 0.5))
     scene.add(new THREE.HemisphereLight(0xdcefff, 0xfff8ec, 0.85))
     const sun = new THREE.DirectionalLight(0xfff3da, 3.0)
-    sun.position.set(26, 42, 14)
+    sun.position.set(30, 44, 16)
     sun.castShadow = true
     sun.shadow.mapSize.set(2048, 2048)
-    sun.shadow.camera.left = -24
-    sun.shadow.camera.right = 24
-    sun.shadow.camera.top = 26
-    sun.shadow.camera.bottom = -24
+    sun.shadow.camera.left = -38
+    sun.shadow.camera.right = 38
+    sun.shadow.camera.top = 38
+    sun.shadow.camera.bottom = -38
     sun.shadow.camera.near = 5
-    sun.shadow.camera.far = 120
+    sun.shadow.camera.far = 160
     sun.shadow.bias = -0.0004
     scene.add(sun)
 
-    // warm bounce light inside the courtyard
-    const courtLight = new THREE.PointLight(0xfff0d0, 30, 30, 2)
-    courtLight.position.set(0, 5, -17)
-    scene.add(courtLight)
+    // warm bounce in the plaza + terrace lantern glow
+    const plazaLight = new THREE.PointLight(0xfff0d0, 22, 26, 2)
+    plazaLight.position.set(-2, 4.5, -3)
+    scene.add(plazaLight)
+    const terraceLight = new THREE.PointLight(0xffe6c0, 14, 14, 2)
+    terraceLight.position.set(12.4, 2.6, 1.6)
+    scene.add(terraceLight)
 
     // ---- sky dome + sun disc ----
     {
@@ -766,19 +681,42 @@ export function useCycladesScene(containerRef) {
       scene.add(sunSprite)
     }
 
+    // ---- shared materials ----
+    const plasterTex = toTex(makePlasterCanvas())
+    const plasterBump = toTex(makePlasterBumpCanvas())
+    const plasterNormal = toTexLinear(heightToNormalCanvas(makePlasterBumpCanvas(), 2.6))
+    plasterNormal.wrapS = plasterNormal.wrapT = THREE.RepeatWrapping
+    plasterNormal.repeat.set(3, 3)
+    texAssets.push(plasterTex, plasterBump, plasterNormal)
+    M.plaster = new THREE.MeshStandardMaterial({
+      map: plasterTex, bumpMap: plasterBump, bumpScale: 0.25,
+      normalMap: plasterNormal, normalScale: new THREE.Vector2(0.8, 0.8),
+      color: 0xffffff, roughness: 0.92, metalness: 0
+    })
+    M.plasterDark = new THREE.MeshStandardMaterial({
+      map: plasterTex, bumpMap: plasterBump, bumpScale: 0.2,
+      normalMap: plasterNormal, normalScale: new THREE.Vector2(0.7, 0.7),
+      color: 0xd8d2c4, roughness: 0.95
+    })
+    M.white = new THREE.MeshStandardMaterial({ color: 0xfdfcf6, roughness: 0.85 })
+    M.wood = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#7a5a38')), roughness: 0.8 })
+    M.woodDark = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#5a4632')), roughness: 0.85 })
+    M.shutter = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#2e6b6b')), roughness: 0.75 })
+    M.blue = new THREE.MeshStandardMaterial({ color: 0x2a5aa8, roughness: 0.55 })
+    M.dome = new THREE.MeshStandardMaterial({ color: 0x3f6fb5, roughness: 0.5 })
+    M.terra = new THREE.MeshStandardMaterial({ map: toTex(makeTerracottaCanvas()), roughness: 0.85 })
+    M.leaf = new THREE.MeshStandardMaterial({ map: toTex(makeLeafCanvas()), alphaTest: 0.3, side: THREE.DoubleSide, roughness: 0.8 })
+    texAssets.push(M.wood.map, M.woodDark.map, M.shutter.map, M.terra.map, M.leaf.map)
+
     // ---- build ----
     createGround()
     createSea()
-    createBuildings()
+    createTown()
     createBellTower()
-    createDoors()
-    createBlueGate()
-    createRooftopDomes()
-    createSideAlleys()
+    createArchway()
     createWindows()
     createBougainvillea()
     createProps()
-    createCourt()
     createFauna()
 
     const onResize = () => {
@@ -791,6 +729,7 @@ export function useCycladesScene(containerRef) {
     window.addEventListener('resize', onResize)
     dispose.onCleanup = () => {
       window.removeEventListener('resize', onResize)
+      cleanupInput?.()
     }
 
     // ---- animation ----
@@ -806,83 +745,205 @@ export function useCycladesScene(containerRef) {
       for (const u of swayUniforms) u.value = elapsed
       if (bells) {
         bells.forEach((b, i) => {
-          b.group.rotation.x = Math.sin(elapsed * 1.6 + i * 1.7) * 0.12
-          b.group.rotation.z = Math.cos(elapsed * 1.3 + i * 2.1) * 0.08
+          b.rotation.x = Math.sin(elapsed * 1.6 + i * 1.7) * 0.14
+          b.rotation.z = Math.cos(elapsed * 1.3 + i * 2.1) * 0.09
         })
       }
-      if (birds) for (const b of birds) updateBird(b, elapsed, delta)
-      if (cat) updateCat(cat, elapsed)
+      if (gulls) for (const g of gulls) updateGull(g, elapsed)
+      if (flames) for (const f of flames) f.material.emissiveIntensity = 2.2 + Math.sin(elapsed * 13 + f.userData.i) * 0.6
       if (seaMapRef) seaMapRef.offset.x += delta * 0.003
       if (foamMapRef) foamMapRef.offset.x -= delta * 0.012
-      orbit.update()
+
+      updateController(delta)
       renderer.render(scene, camera)
     }
     animate()
   }
 
-  // ---------- ground: cobblestone alley ----------
+  // ---------- FPS controller: drag-look + WASD, clamped to WALK_RECTS ----------
+
+  function walkable(x, z) {
+    for (const [x1, x2, z1, z2] of WALK_RECTS) {
+      if (x >= x1 + RADIUS && x <= x2 - RADIUS && z >= z1 + RADIUS && z <= z2 - RADIUS) return true
+    }
+    return false
+  }
+
+  function setupInput(dom) {
+    const MOVE_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'])
+    const isEditable = (t) => t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)
+    const onKeyDown = (e) => {
+      if (isEditable(e.target)) return
+      if (MOVE_CODES.has(e.code)) {
+        ctrl.keys.add(e.code)
+        e.preventDefault()
+      }
+    }
+    const onKeyUp = (e) => ctrl.keys.delete(e.code)
+    const onBlur = () => ctrl.keys.clear()
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+
+    const onDown = (e) => {
+      ctrl.drag = true
+      ctrl.lx = e.clientX
+      ctrl.ly = e.clientY
+      dom.setPointerCapture?.(e.pointerId)
+    }
+    const onMove = (e) => {
+      if (!ctrl.drag) return
+      const dx = e.clientX - ctrl.lx
+      const dy = e.clientY - ctrl.ly
+      ctrl.lx = e.clientX
+      ctrl.ly = e.clientY
+      ctrl.yaw -= dx * 0.0038
+      ctrl.pitch = Math.max(-1.45, Math.min(1.45, ctrl.pitch - dy * 0.0038))
+    }
+    const onUp = () => { ctrl.drag = false }
+    dom.addEventListener('pointerdown', onDown)
+    dom.addEventListener('pointermove', onMove)
+    dom.addEventListener('pointerup', onUp)
+    dom.addEventListener('pointerleave', onUp)
+
+    cleanupInput = () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+      dom.removeEventListener('pointerdown', onDown)
+      dom.removeEventListener('pointermove', onMove)
+      dom.removeEventListener('pointerup', onUp)
+      dom.removeEventListener('pointerleave', onUp)
+    }
+  }
+
+  const _fw = new THREE.Vector3()
+  const _rt = new THREE.Vector3()
+  const _tv = new THREE.Vector3()
+
+  function updateController(dt) {
+    // arrow-key look
+    if (ctrl.keys.has('ArrowLeft')) ctrl.yaw += 1.9 * dt
+    if (ctrl.keys.has('ArrowRight')) ctrl.yaw -= 1.9 * dt
+    if (ctrl.keys.has('ArrowUp')) ctrl.pitch = Math.min(1.45, ctrl.pitch + 1.4 * dt)
+    if (ctrl.keys.has('ArrowDown')) ctrl.pitch = Math.max(-1.45, ctrl.pitch - 1.4 * dt)
+
+    // WASD on the ground plane
+    const f = (ctrl.keys.has('KeyW') ? 1 : 0) - (ctrl.keys.has('KeyS') ? 1 : 0)
+    const s = (ctrl.keys.has('KeyD') ? 1 : 0) - (ctrl.keys.has('KeyA') ? 1 : 0)
+    const run = ctrl.keys.has('ShiftLeft') || ctrl.keys.has('ShiftRight')
+    const speed = run ? RUN_SPEED : WALK_SPEED
+    _fw.set(-Math.sin(ctrl.yaw), 0, -Math.cos(ctrl.yaw))
+    _rt.set(Math.cos(ctrl.yaw), 0, -Math.sin(ctrl.yaw))
+    _tv.set(0, 0, 0)
+    if (f || s) {
+      _tv.addScaledVector(_fw, f).addScaledVector(_rt, s)
+      if (_tv.lengthSq() > 0) _tv.normalize().multiplyScalar(speed)
+    }
+    const k = 1 - Math.exp(-10 * dt)
+    ctrl.vel.lerp(_tv, k)
+
+    let nx = ctrl.pos.x + ctrl.vel.x * dt
+    let nz = ctrl.pos.z + ctrl.vel.z * dt
+    if (walkable(nx, nz)) {
+      ctrl.pos.x = nx
+      ctrl.pos.z = nz
+    } else if (walkable(nx, ctrl.pos.z)) {
+      ctrl.pos.x = nx
+      ctrl.vel.z *= 0.4
+    } else if (walkable(ctrl.pos.x, nz)) {
+      ctrl.pos.z = nz
+      ctrl.vel.x *= 0.4
+    } else {
+      ctrl.vel.set(0, 0, 0)
+    }
+
+    // subtle head bob tied to actual speed
+    const sp = ctrl.vel.length()
+    const targetAmp = sp > 0.25 ? Math.min(sp / RUN_SPEED, 1) * 0.032 : 0
+    ctrl.bobAmp += (targetAmp - ctrl.bobAmp) * Math.min(1, 8 * dt)
+    ctrl.bob += dt * (2.0 + sp * 1.9)
+
+    camera.position.set(ctrl.pos.x, EYE + Math.sin(ctrl.bob * 2) * ctrl.bobAmp, ctrl.pos.z)
+    camera.rotation.set(ctrl.pitch, ctrl.yaw, 0)
+  }
+
+  // ---------- ground: cobblestone street + flagstone plaza/alleys/terrace ----------
 
   function createGround() {
-    // land (cliff top) — ends at the sea cliff edge (z = -20); the sea fills everything beyond
-    // the base is split into four slabs, leaving a hole for the left side alley's lower terrace (pit)
+    // land base: x -40..13.4, z -19.5..70 (sea beyond the north + east cliff edges)
     const baseMat = new THREE.MeshStandardMaterial({ color: 0xe2dbcb, roughness: 0.96 })
-    const addBase = (w, d, x, z) => {
-      const g = new THREE.PlaneGeometry(w, d)
-      g.rotateX(-Math.PI / 2)
-      const m = new THREE.Mesh(g, baseMat)
-      m.position.set(x, -0.06, z)
-      m.receiveShadow = true
-      scene.add(m)
-    }
-    addBase(139.5, 160, -80.25, 60)   // A: x -150..-10.5
-    addBase(155, 160, 72.5, 60)       // B: x -5..150
-    addBase(5.5, 21.5, -7.75, -9.25)  // C: x -10.5..-5, z -20..1.5
-    addBase(5.5, 131.6, -7.75, 74.2)  // D: x -10.5..-5, z 8.4..140
+    const base = new THREE.Mesh(new THREE.PlaneGeometry(53.4, 89.5), baseMat)
+    base.rotation.x = -Math.PI / 2
+    base.position.set(-13.3, -0.06, 25.25)
+    base.receiveShadow = true
+    scene.add(base)
 
     const mortarTex = toTex(makeMortarCanvas())
     texAssets.push(mortarTex)
     const mortarNormal = toTexLinear(heightToNormalCanvas(makeMortarCanvas(512), 2.4))
     mortarNormal.wrapS = mortarNormal.wrapT = THREE.RepeatWrapping
     mortarNormal.repeat.set(4, 8)
-    const mortarMicro = makeTileNormalTex(77, 256, 1.4, 10)
-    texAssets.push(mortarNormal, mortarMicro)
-    const mortarMat = new THREE.MeshStandardMaterial({
+    texAssets.push(mortarNormal)
+    const streetMat = new THREE.MeshStandardMaterial({
       map: mortarTex,
       normalMap: mortarNormal,
       normalScale: new THREE.Vector2(1.1, 1.1),
       roughnessMap: mortarTex,
       color: 0xffffff, roughness: 0.9
     })
-    // gently curving street, extended both behind the camera (+z) and into the far town (-z)
-    const ST_ZMIN = -19, ST_ZMAX = 40
+    const flagMat = (rx, ry) => {
+      const t = toTex(makeFlagstoneCanvas(512))
+      t.wrapS = t.wrapT = THREE.RepeatWrapping
+      t.repeat.set(rx, ry)
+      texAssets.push(t)
+      return new THREE.MeshStandardMaterial({ map: t, roughness: 0.92 })
+    }
+
+    // gently curving street, entrance (z=34) to the cliff overlook (z=-19.5)
+    const ST_ZMIN = -19.5, ST_ZMAX = 34
+    const stMid = (ST_ZMIN + ST_ZMAX) / 2
     const path = new THREE.PlaneGeometry(SIDE * 2 + 2.4, ST_ZMAX - ST_ZMIN, 24, 96)
     path.rotateX(-Math.PI / 2)
     {
       const pos = path.attributes.position
       for (let i = 0; i < pos.count; i++) {
-        const x = pos.getX(i), z = pos.getZ(i)
+        const x = pos.getX(i), z = pos.getZ(i) + stMid
         pos.setX(i, x + Math.sin(z * 0.12) * 0.35)
         pos.setY(i, Math.sin(x * 2.1 + z * 1.7) * 0.02 + Math.cos(x * 3.3 - z * 0.9) * 0.015)
       }
       path.computeVertexNormals()
     }
-    const pathMesh = new THREE.Mesh(path, mortarMat)
-    pathMesh.position.y = -0.02
+    const pathMesh = new THREE.Mesh(path, streetMat)
+    pathMesh.position.set(0, -0.02, stMid)
     pathMesh.receiveShadow = true
     scene.add(pathMesh)
 
-    // instanced rounded basalt cobbles across the full street
+    // flagstones: plaza, right alley, sea terrace, left alley
+    const flag = (w, d, x, z, rx, ry) => {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), flagMat(rx, ry))
+      m.rotation.x = -Math.PI / 2
+      m.position.set(x, -0.02, z)
+      m.receiveShadow = true
+      scene.add(m)
+    }
+    flag(9.2, 9, -1.9, -3, 3, 3)       // plaza
+    flag(4.7, 2.4, 5.05, -2, 2, 1)     // right alley
+    flag(5.8, 10.5, 10.3, -2.75, 2, 3) // sea terrace
+    flag(4.3, 3.0, -4.85, 6.3, 2, 1)   // left alley
+
+    // instanced rounded cobbles across the street
     const stoneGeo = new THREE.IcosahedronGeometry(0.085, 1)
     stoneGeo.scale(1, 0.45, 1)
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.05, normalMap: mortarMicro, normalScale: new THREE.Vector2(0.6, 0.6) })
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0.05 })
     const dummy = new THREE.Object3D()
     const color = new THREE.Color()
-    const STONES = 2700
+    const STONES = 2600
     const stones = new THREE.InstancedMesh(stoneGeo, stoneMat, STONES)
     stones.castShadow = true
     stones.receiveShadow = true
     for (let i = 0; i < STONES; i++) {
-      const z = ST_ZMIN + 2 + Math.random() * (ST_ZMAX - ST_ZMIN - 4)
+      const z = ST_ZMIN + 1 + Math.random() * (ST_ZMAX - ST_ZMIN - 2)
       const halfW = SIDE - 0.35
       const x = (Math.random() - 0.5) * halfW * 2
       const s = 0.6 + Math.random() * 0.7
@@ -901,64 +962,80 @@ export function useCycladesScene(containerRef) {
     scene.add(stones)
   }
 
-  // ---------- sea: the town sits on a cliff above open water ----------
+  // ---------- sea: the village sits on a headland — cliff north + east, open water beyond ----------
 
   function createSea() {
-    const CLIFF_Z = -20
-    // cliff face dropping from the terrace (y = 0) down to below sea level
-    const cliff = new THREE.Mesh(
-      new THREE.BoxGeometry(300, 9, 1.2),
-      new THREE.MeshStandardMaterial({ color: 0xc3b89f, roughness: 0.96 })
-    )
-    cliff.position.set(0, -4.5, CLIFF_Z - 0.55)
-    cliff.receiveShadow = true
-    scene.add(cliff)
+    const CLIFF_Z = -19.5, CLIFF_X = 13.4
+    const cliffMat = new THREE.MeshStandardMaterial({ color: 0xc3b89f, roughness: 0.96 })
+    // north cliff face (drop from the overlook plaza)
+    const cliffN = new THREE.Mesh(new THREE.BoxGeometry(56, 9, 1.2), cliffMat)
+    cliffN.position.set(-13.3, -4.5, CLIFF_Z - 0.6)
+    cliffN.receiveShadow = true
+    scene.add(cliffN)
+    // east cliff face (drop from the sea terrace)
+    const cliffE = new THREE.Mesh(new THREE.BoxGeometry(1.2, 9, 92), cliffMat)
+    cliffE.position.set(CLIFF_X + 0.6, -4.5, 26)
+    cliffE.receiveShadow = true
+    scene.add(cliffE)
 
-    // sea surface: deep blue with a gradient toward a hazy horizon (fog-free so it reads at distance)
+    // sea surface: tileable fBm water, fogged into the horizon haze
     const seaTex = toTex(makeSeaCanvas())
-    seaTex.wrapS = THREE.RepeatWrapping
-    seaTex.repeat.set(2, 1)
+    seaTex.wrapS = seaTex.wrapT = THREE.MirroredRepeatWrapping
+    seaTex.repeat.set(40, 25)
     seaMapRef = seaTex
     texAssets.push(seaTex)
     const sea = new THREE.Mesh(
-      new THREE.PlaneGeometry(900, 480),
-      new THREE.MeshStandardMaterial({ map: seaTex, roughness: 0.2, metalness: 0.1, fog: false })
+      new THREE.PlaneGeometry(1600, 1000),
+      new THREE.MeshStandardMaterial({ map: seaTex, roughness: 0.25, metalness: 0.05 })
     )
     sea.rotation.x = -Math.PI / 2
-    sea.position.set(0, -8, -200)
+    sea.position.set(100, -8, -150)
     scene.add(sea)
 
-    // waterline foam: band climbing the cliff face + slick on the water at its foot
+    // waterline foam: band climbing each cliff face + slick on the water at its foot
     foamMapRef = toTex(makeFoamCanvas())
     foamMapRef.wrapS = foamMapRef.wrapT = THREE.RepeatWrapping
-    foamMapRef.repeat.set(24, 1)
     texAssets.push(foamMapRef)
     const foamMat = new THREE.MeshStandardMaterial({
       map: foamMapRef, transparent: true, opacity: 0.85, roughness: 0.4, fog: false, depthWrite: false
     })
-    const foamWall = new THREE.Mesh(new THREE.PlaneGeometry(300, 1.6), foamMat)
-    foamWall.position.set(0, -7.65, -19.93)
-    scene.add(foamWall)
-    const foamFloor = new THREE.Mesh(new THREE.PlaneGeometry(300, 1.0), foamMat)
-    foamFloor.rotation.x = -Math.PI / 2
-    foamFloor.position.set(0, -7.985, -20.4)
-    scene.add(foamFloor)
+    const foamWallN = new THREE.Mesh(new THREE.PlaneGeometry(56, 1.6), foamMat)
+    foamWallN.position.set(-13.3, -7.65, CLIFF_Z - 1.17)
+    scene.add(foamWallN)
+    const foamFloorN = new THREE.Mesh(new THREE.PlaneGeometry(56, 1.0), foamMat)
+    foamFloorN.rotation.x = -Math.PI / 2
+    foamFloorN.position.set(-13.3, -7.985, CLIFF_Z - 1.4)
+    scene.add(foamFloorN)
+    const foamWallE = new THREE.Mesh(new THREE.PlaneGeometry(92, 1.6), foamMat)
+    foamWallE.rotation.y = -Math.PI / 2
+    foamWallE.position.set(CLIFF_X + 1.17, -7.65, 26)
+    scene.add(foamWallE)
+    const foamFloorE = new THREE.Mesh(new THREE.PlaneGeometry(1.0, 92), foamMat)
+    foamFloorE.rotation.x = -Math.PI / 2
+    foamFloorE.position.set(CLIFF_X + 1.4, -7.985, 26)
+    scene.add(foamFloorE)
 
-    // distant hazy headlands (clusters of low hills) on the water
-    const isleMat1 = new THREE.MeshStandardMaterial({ color: 0x5484ad, roughness: 0.95, fog: false })
-    const isleMat2 = new THREE.MeshStandardMaterial({ color: 0x658fb2, roughness: 0.95, fog: false })
-    const addIsle = (x, z, r, sx, sy, sz, mat) => {
-      const m = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 12), mat)
-      m.scale.set(sx, sy, sz)
-      m.position.set(x, -8 + r * sy, z)
+    // distant headlands: flat silhouette cards standing in the haze (view-corridor facing)
+    const isleMat1 = new THREE.MeshStandardMaterial({ color: 0x8fb0c6, roughness: 0.95, side: THREE.DoubleSide })
+    const isleMat2 = new THREE.MeshStandardMaterial({ color: 0x9bbccd, roughness: 0.95, side: THREE.DoubleSide })
+    const addRidge = (x, z, len, h, mat, ry = 0) => {
+      const s = new THREE.Shape()
+      const L = len / 2
+      s.moveTo(-L, 0)
+      s.bezierCurveTo(-L * 0.6, h, -L * 0.15, h * 0.4, 0, h * 0.85)
+      s.bezierCurveTo(L * 0.2, h * 1.15, L * 0.55, h * 0.5, L, 0)
+      s.closePath()
+      const m = new THREE.Mesh(new THREE.ShapeGeometry(s, 12), mat)
+      m.position.set(x, -7.9, z)
+      m.rotation.y = ry
       scene.add(m)
     }
-    addIsle(-64, -300, 26, 1.25, 0.4, 0.7, isleMat1)   // left headland (two low hills)
-    addIsle(-38, -294, 15, 1.15, 0.34, 0.6, isleMat1)
-    addIsle(90, -330, 20, 1.2, 0.4, 0.6, isleMat2)     // right headland
-    addIsle(112, -324, 12, 1.05, 0.3, 0.5, isleMat2)
+    addRidge(-55, -195, 150, 11, isleMat1)          // north headland (seen from the overlook)
+    addRidge(-150, -230, 90, 7, isleMat1)
+    addRidge(200, -90, 120, 9, isleMat2, -Math.PI / 2)  // east islet (seen from the terrace)
+    addRidge(235, -20, 70, 6, isleMat2, -Math.PI / 2)
 
-    // a small white yacht on the water
+    // a small white yacht on the water, framed by the terrace view
     const yacht = new THREE.Group()
     const hullMat = new THREE.MeshStandardMaterial({ color: 0xf6f4ec, roughness: 0.5, fog: false })
     const hull = new THREE.Mesh(new THREE.BoxGeometry(3.0, 0.7, 1.1), hullMat)
@@ -986,35 +1063,17 @@ export function useCycladesScene(containerRef) {
     sail.position.set(-0.4, 0.4, 0)
     sail.rotation.y = Math.PI / 2
     yacht.add(sail)
-    yacht.position.set(22, -7.7, -140)
-    yacht.rotation.y = -0.4
-    yacht.scale.setScalar(1.4)
-    yacht.traverse((o) => { if (o.isMesh) o.castShadow = false })
+    yacht.position.set(60, -7.7, -50)
+    yacht.rotation.y = Math.PI / 2 + 0.15
+    yacht.scale.setScalar(1.6)
     scene.add(yacht)
   }
 
-  // ---------- buildings: whitewashed cubist massing ----------
+  // ---------- town: whitewashed massing enclosing the walkable network ----------
 
-  function createBuildings() {
-    const plasterTex = toTex(makePlasterCanvas())
-    const plasterBump = toTex(makePlasterBumpCanvas())
-    const plasterNormal = toTexLinear(heightToNormalCanvas(makePlasterBumpCanvas(), 2.6))
-    plasterNormal.wrapS = plasterNormal.wrapT = THREE.RepeatWrapping
-    plasterNormal.repeat.set(3, 3)
-    texAssets.push(plasterTex, plasterBump, plasterNormal)
-    const plasterMat = new THREE.MeshStandardMaterial({
-      map: plasterTex, bumpMap: plasterBump, bumpScale: 0.25,
-      normalMap: plasterNormal, normalScale: new THREE.Vector2(0.8, 0.8),
-      color: 0xffffff, roughness: 0.92, metalness: 0
-    })
-    const darkPlaster = new THREE.MeshStandardMaterial({
-      map: plasterTex, bumpMap: plasterBump, bumpScale: 0.2,
-      normalMap: plasterNormal, normalScale: new THREE.Vector2(0.7, 0.7),
-      color: 0xd8d2c4, roughness: 0.95
-    })
-
+  function createTown() {
     // wall: deterministically warped box (no cracks at shared corners)
-    const wall = (w, h, d, x, y, z, mat = plasterMat) => {
+    const wall = (w, h, d, x, y, z, mat = M.plaster) => {
       const geo = new THREE.BoxGeometry(w, h, d, 6, 8, 2)
       const pos = geo.attributes.position
       for (let i = 0; i < pos.count; i++) {
@@ -1031,772 +1090,337 @@ export function useCycladesScene(containerRef) {
       scene.add(m)
       return m
     }
-    // bright coping band along the top of a wall
-    const coping = (w, d, x, y, z, rotY = 0) => {
-      const m = new THREE.Mesh(
-        new THREE.BoxGeometry(w + 0.1, 0.12, d + 0.1),
-        new THREE.MeshStandardMaterial({ color: 0xfdfcf6, roughness: 0.85 })
-      )
+    // bright coping band along the top of a block
+    const coping = (w, d, x, y, z) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w + 0.12, 0.14, d + 0.12), M.white)
       m.position.set(x, y, z)
-      m.rotation.y = rotY
       m.castShadow = true
       scene.add(m)
     }
 
-    // left side (face at x = -SIDE): tall house with the blue door + bougainvillea wall
-    const L1 = wall(4.5, 10.5, 9, -4.85, 5.25, -5)          // L1: z -9.5..-0.5
-    const L2a = wall(4.5, 8.5, 7, -4.85, 4.25, 3)            // L2a: z -0.5..6.5 (blue door + tree)
-    wall(4.5, 13, 5.5, -4.85, 6.5, -16.25)       // L3: far high house
-    wall(4.5, 9.5, 4.5, -4.85, 4.75, -11.5)      // L4: fills the gap
-    coping(9, 4.5, -4.85, 10.55, -5)
-    coping(7, 4.5, -4.85, 8.55, 3)
-    coping(5.5, 4.5, -4.85, 13.05, -16.25)
-    // upper floor jutting over the alley (eave)
-    wall(1.9, 0.35, 7, -2.75, 8.7, -4)
-
-    // right side (face at x = +SIDE): church wall + bell tower + houses
-    const R1a = wall(4.5, 9, 3, 4.85, 4.5, -9.5)             // R1a: z -11..-8
-    const R1b = wall(4.5, 9, 3, 4.85, 4.5, -2.5)             // R1b: z -4..-1 (stone patch)
-    const R2 = wall(4.5, 7.5, 10, 4.85, 3.75, 4)             // R2: z -1..9 (wooden door)
-    wall(4.5, 12, 6, 4.85, 6, -13.5, darkPlaster) // R3: far
-    coping(3, 4.5, 4.85, 9.05, -9.5)
-    coping(3, 4.5, 4.85, 9.05, -2.5)
-    coping(10, 4.5, 4.85, 7.55, 4)
-    coping(6, 4.5, 4.85, 12.05, -13.5)
-
-    // the street continues behind the camera (+z) so turning around keeps the town going
-    const L5 = wall(4.5, 9.5, 7.5, -4.85, 4.75, 13.25)        // L5: z 9.5..17
-    wall(4.5, 12, 6.5, -4.85, 6, 20.25)            // L6: z 17..23.5
-    const R4 = wall(4.5, 8.5, 7, 4.85, 4.25, 12.5)            // R4: z 9..16
-    wall(4.5, 11, 7, 4.85, 5.5, 19.5, darkPlaster) // R5: z 16..23
-    coping(7.5, 4.5, -4.85, 9.55, 13.25)
-    coping(6.5, 4.5, -4.85, 12.05, 20.25)
-    coping(7, 4.5, 4.85, 8.55, 12.5)
-    coping(7, 4.5, 4.85, 11.05, 19.5)
-    // one more block so the street keeps going behind
-    wall(4.5, 10, 6.5, -4.85, 5, 26.75)            // L7: z 23.5..30
-    wall(4.5, 9, 6, 4.85, 4.5, 26, darkPlaster)    // R6: z 23..29
-    coping(6.5, 4.5, -4.85, 10.05, 26.75)
-    coping(6, 4.5, 4.85, 9.05, 26)
-
-    // far end: low side walls framing the courtyard gap
-    wall(2.5, 5.0, 0.9, -2.65, 2.5, -15.5)       // C-left
-    wall(2.5, 6.0, 0.9, 2.65, 3.0, -15.5)        // C-right
-    coping(0.9, 2.5, -2.65, 5.05, -15.5)
-    coping(0.9, 2.5, 2.65, 6.05, -15.5)
-
-    // the far end opens onto the sea (see createSea) — no town cluster beyond the cliff
-
-    // ---- wall detail pass: crack/stain decals + wall-mounted votive lamp ----
-    // votive oil lamp on a small shelf fixed to the right wall (R1b face at x = 2.6)
-    const lampMat = new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.5, metalness: 0.3 })
-    const lamp = new THREE.Mesh(new THREE.LatheGeometry([
-      new THREE.Vector2(0.02, 0), new THREE.Vector2(0.09, 0.015), new THREE.Vector2(0.11, 0.05),
-      new THREE.Vector2(0.09, 0.07), new THREE.Vector2(0.05, 0.075), new THREE.Vector2(0.045, 0.1)
-    ], 12), lampMat)
-    lamp.position.set(SIDE - 0.22, 1.78, -2.5)
-    lamp.castShadow = true
-    scene.add(lamp)
-    const flame = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 6), new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffa040, emissiveIntensity: 2.4 }))
-    flame.position.set(SIDE - 0.22, 1.9, -2.5)
-    scene.add(flame)
-    const shelf = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.6), new THREE.MeshStandardMaterial({ color: 0x9a9284, roughness: 0.95 }))
-    shelf.position.set(SIDE - 0.21, 1.75, -2.5)
-    shelf.castShadow = true
-    scene.add(shelf)
-    for (const sz of [-0.22, 0.22]) {
-      const brace = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.05, 0.05), shelf.material)
-      brace.position.set(SIDE - 0.24, 1.69, -2.5 + sz)
-      brace.rotation.z = 0.5
-      scene.add(brace)
-    }
-
-    const crackTex = toTex(makeCrackCanvas())
-    const stainTex = toTex(makeStainCanvas())
-    texAssets.push(crackTex, stainTex)
-    const decalMat = (tex, op) => new THREE.MeshStandardMaterial({
-      map: tex, transparent: true, opacity: op, roughness: 1, depthWrite: false,
-      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+    // [x1, x2, z1, z2, height] — every block fully encloses the non-walkable side of a walk rect
+    const blocks = [
+      // left column (faces +x toward the street / plaza)
+      [-7.4, -2.7, -19.5, -16, 7.5],
+      [-7.4, -2.7, -16, -11.5, 10.5],
+      [-7.4, -2.7, -11.5, -7.5, 8.5],
+      [-9.4, -6.5, -4.65, 1.5, 9.0],    // plaza west wall (bell tower sits at its north end)
+      [-7.4, -2.7, 1.5, 4.8, 7.0],
+      [-8.2, -7.0, 4.8, 7.8, 6.5],      // left alley dead end (blue door)
+      [-7.4, -2.7, 7.8, 13, 8.0],
+      [-7.4, -2.7, 13, 19, 9.5],
+      [-7.4, -2.7, 19, 25, 7.5],
+      [-7.4, -2.7, 25, 29.5, 10.0],
+      [-7.4, -2.7, 29.5, 34.5, 8.0],
+      // right column (faces -x toward the street)
+      [2.7, 7.4, -19.5, -3.2, 8.5],
+      [2.7, 7.4, -0.8, 6, 6.5],
+      [2.7, 7.4, 6, 12, 9.0],
+      [2.7, 7.4, 12, 18, 7.0],
+      [2.7, 7.4, 18, 24, 8.5],
+      [2.7, 7.4, 24, 29, 7.0],
+      [2.7, 7.4, 29, 34.5, 9.5],
+      // sea terrace framing (east headland)
+      [7.4, 13.4, -10.5, -8, 7.0],
+      [7.4, 13.4, 2.5, 5.5, 6.0],
+      [7.4, 14.4, -19.5, -10.5, 7.5],
+      // south end: church facade closing the street vista
+      [-3.4, 3.4, 34.5, 36.8, 9.5]
+    ]
+    blocks.forEach(([x1, x2, z1, z2, h], i) => {
+      const w = x2 - x1, d = z2 - z1
+      const cx = (x1 + x2) / 2, cz = (z1 + z2) / 2
+      const hh = h + (vhash(cx, 0, cz) * 0.5 + 0.5) * 0.8
+      const mat = i % 4 === 3 ? M.plasterDark : M.plaster
+      wall(w, hh, d, cx, hh / 2, cz, mat)
+      coping(w, d, cx, hh + 0.07, cz)
     })
-    const crackMat = decalMat(crackTex, 0.6)
-    const stainMat = decalMat(stainTex, 0.6)
-    const addDecal = (mesh, mat, px, py, pz, ry, sx, sy, sz) => {
-      const dg = new DecalGeometry(mesh, new THREE.Vector3(px, py, pz), new THREE.Euler(0, ry, 0), new THREE.Vector3(sx, sy, sz))
-      scene.add(new THREE.Mesh(dg, mat))
+
+    // far-town backdrop volumes, visible above the rooflines to the west
+    const far = [
+      [-12.4, -3.2, 4.5, 4.5, 6.5],
+      [-14.5, 1.5, 5.5, 5.5, 9.0],
+      [-12.0, -15.5, 4.5, 6.5, 8.0],
+      [-13.5, 20.5, 4.5, 5.0, 6.0],
+      [-12.8, 30.0, 4.0, 4.0, 7.5]
+    ]
+    for (const [x, z, w, d, h] of far) {
+      wall(w, h, d, x, h / 2, z, M.plaster)
+      coping(w, d, x, h + 0.07, z)
     }
-    const HALF_PI = Math.PI / 2
-    // ground-level stress cracks on both alley faces
-    addDecal(L1, crackMat, -2.66, 0.6, -2.8, HALF_PI, 0.7, 2.0, 0.5)
-    addDecal(L2a, crackMat, -2.66, 0.5, 4.8, HALF_PI, 0.55, 1.6, 0.5)
-    addDecal(L5, crackMat, -2.66, 0.7, 12.2, HALF_PI, 0.6, 1.8, 0.5)
-    addDecal(R2, crackMat, 2.66, 0.55, 7.2, -HALF_PI, 0.6, 1.5, 0.5)
-    addDecal(R4, crackMat, 2.66, 0.6, 15.2, -HALF_PI, 0.65, 1.7, 0.5)
-    // limewash drip streaks below windows
-    addDecal(R1a, stainMat, 2.66, 5.3, -8.5, -HALF_PI, 0.5, 1.6, 0.5)
-    addDecal(L1, stainMat, -2.66, 5.9, -2.5, HALF_PI, 0.5, 1.4, 0.5)
+    // one blue dome on the far cluster
+    const farDome = new THREE.Mesh(new THREE.SphereGeometry(1.3, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), M.dome)
+    farDome.position.set(-14.5, 9.05, 1.5)
+    farDome.castShadow = true
+    scene.add(farDome)
+
+    // church dome + drum closing the south vista
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.85, 0.9, 18), M.white)
+    drum.position.set(0, 9.95, 35.65)
+    drum.castShadow = true
+    scene.add(drum)
+    const churchDome = new THREE.Mesh(new THREE.SphereGeometry(1.7, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2), M.dome)
+    churchDome.position.set(0, 10.4, 35.65)
+    churchDome.castShadow = true
+    scene.add(churchDome)
+    const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.7, 0.06), M.white)
+    crossV.position.set(0, 12.35, 35.65)
+    scene.add(crossV)
+    const crossH = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.06, 0.06), M.white)
+    crossH.position.set(0, 12.45, 35.65)
+    scene.add(crossH)
+
+    // blue arched door on the church (south vista payoff) with a dark recess
+    const churchDoor = new THREE.Mesh(archWallGeo(2.3, 3.1, 1.25, 2.3, 0.16), M.blue)
+    churchDoor.position.set(0, 0, 34.42)
+    churchDoor.castShadow = true
+    scene.add(churchDoor)
+    const churchRecess = new THREE.Mesh(new THREE.BoxGeometry(1.3, 2.4, 0.06), new THREE.MeshStandardMaterial({ color: 0x14203a, roughness: 0.9 }))
+    churchRecess.position.set(0, 1.2, 34.48)
+    scene.add(churchRecess)
+    // flanking pots + wall lamp above the arch
+    for (const sx of [-1.05, 1.05]) {
+      const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.22, 0.44, 10), M.terra)
+      pot.position.set(sx, 0.22, 34.35)
+      pot.castShadow = true
+      scene.add(pot)
+      const bush = new THREE.Mesh(new THREE.SphereGeometry(0.26, 10, 8), new THREE.MeshStandardMaterial({ color: 0x4e7a3d, roughness: 0.9 }))
+      bush.position.set(sx, 0.6, 34.35)
+      bush.castShadow = true
+      scene.add(bush)
+    }
+    const churchLamp = new THREE.Mesh(
+      new THREE.BoxGeometry(0.16, 0.22, 0.16),
+      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.1 })
+    )
+    churchLamp.position.set(0, 3.55, 34.38)
+    scene.add(churchLamp)
+    const churchBracket = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.22), M.woodDark)
+    churchBracket.position.set(0, 3.7, 34.42)
+    scene.add(churchBracket)
+
+    // cliff-edge parapets (lean-on railings at the overlook + terrace)
+    const parapet = (w, d, x, z) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.72, d), M.plaster)
+      m.position.set(x, 0.36, z)
+      m.castShadow = true
+      m.receiveShadow = true
+      scene.add(m)
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(w + 0.08, 0.09, d + 0.08), M.white)
+      cap.position.set(x, 0.765, z)
+      cap.castShadow = true
+      scene.add(cap)
+    }
+    parapet(16, 0.35, -4, -19.55)   // overlook: across the cliff edge
+    parapet(0.35, 10.5, 13.25, -2.75) // terrace: along the east cliff
+    parapet(5.8, 0.35, 10.3, -8.05)  // terrace north return
   }
 
-  // ---------- bell tower ----------
+  // ---------- bell tower at the plaza's northwest corner ----------
 
   function createBellTower() {
-    const g = new THREE.Group()
-    const plasterTex = toTex(makePlasterCanvas(512))
-    texAssets.push(plasterTex)
-    const mat = new THREE.MeshStandardMaterial({ map: plasterTex, color: 0xffffff, roughness: 0.9 })
-    const T = (geo, m = mat) => {
-      const mesh = new THREE.Mesh(geo, m)
-      mesh.castShadow = true
-      mesh.receiveShadow = true
-      g.add(mesh)
-      return mesh
-    }
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x2a2c30, roughness: 0.9 })
+    const cx = -7.95, cz = -6.08
+    const W = 2.9, D = 2.85, H = 6.5
 
-    // stepped body (narrowing courses)
-    T(new THREE.BoxGeometry(2.6, 4.4, 2.6, 4, 6, 4).translate(0, 2.2, 0))
-    T(new THREE.BoxGeometry(2.9, 0.5, 2.9, 4, 2, 4).translate(0, 4.65, 0))
-    const tier = T(new THREE.BoxGeometry(2.2, 3.6, 2.2, 4, 5, 4).translate(0, 6.8, 0))
-    T(new THREE.BoxGeometry(2.4, 0.45, 2.4, 4, 2, 4).translate(0, 8.9, 0))
-    T(new THREE.BoxGeometry(1.9, 0.3, 1.9).translate(0, 9.25, 0))
-    // cross
-    const crossMat = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.85 })
-    T(new THREE.BoxGeometry(0.1, 1.1, 0.1).translate(0, 9.95, 0), crossMat)
-    T(new THREE.BoxGeometry(0.6, 0.1, 0.1).translate(0, 10.25, 0), crossMat)
-
-    // arched opening on the +z face: dark recessed opening + raised frame
-    const recessShape = new THREE.Shape()
-    recessShape.moveTo(-0.7, 0)
-    recessShape.lineTo(0.7, 0)
-    recessShape.lineTo(0.7, 0.9)
-    recessShape.absarc(0, 0.9, 0.7, 0, Math.PI, false)
-    recessShape.closePath()
-    const frameShape = new THREE.Shape()
-    frameShape.moveTo(-0.82, 0)
-    frameShape.lineTo(0.82, 0)
-    frameShape.lineTo(0.82, 0.9)
-    frameShape.absarc(0, 0.9, 0.82, 0, Math.PI, false)
-    frameShape.closePath()
-    const holePath = new THREE.Path()
-    holePath.moveTo(-0.7, 0)
-    holePath.lineTo(0.7, 0)
-    holePath.lineTo(0.7, 0.9)
-    holePath.absarc(0, 0.9, 0.7, 0, Math.PI, false)
-    holePath.closePath()
-    frameShape.holes.push(holePath)
-    // real through-cut arch (CSG): the bells now read against the sky from both sides
-    {
-      const cutGeo = new THREE.ExtrudeGeometry(recessShape, { depth: 3, bevelEnabled: false, curveSegments: 18 })
-      cutGeo.translate(0, 0, -1.5)
-      const towerBrush = new Brush(tier.geometry)
-      towerBrush.updateMatrixWorld()
-      const archBrush = new Brush(cutGeo)
-      archBrush.position.set(0, 6.0, 0)
-      archBrush.updateMatrixWorld()
-      const evTower = new Evaluator()
-      evTower.useGroups = false
-      const towerCut = evTower.evaluate(towerBrush, archBrush, SUBTRACTION)
-      tier.geometry.dispose()
-      tier.geometry = towerCut.geometry
-      tier.geometry.computeVertexNormals()
+    const tower = new THREE.Mesh(new THREE.BoxGeometry(W, H, D, 4, 6, 2), M.plaster)
+    const pos = tower.geometry.attributes.position
+    for (let i = 0; i < pos.count; i++) {
+      const px = pos.getX(i), py = pos.getY(i), pz = pos.getZ(i)
+      pos.setX(i, px + vhash(px, py, pz) * 0.05)
+      pos.setY(i, py + vhash(py, pz, px) * 0.05)
+      pos.setZ(i, pz + vhash(pz, px, py) * 0.05)
     }
-    const frameMatT = new THREE.MeshStandardMaterial({ color: 0xece8dd, roughness: 0.8, side: THREE.DoubleSide })
-    const archFrame = new THREE.Mesh(new THREE.ShapeGeometry(frameShape), frameMatT)
-    archFrame.position.set(0, 6.05, 1.135)
-    g.add(archFrame)
-    const archFrame2 = new THREE.Mesh(new THREE.ShapeGeometry(frameShape), frameMatT)
-    archFrame2.position.set(0, 6.05, -1.135)
-    g.add(archFrame2)
-    // stone sill under the opening on both faces
-    for (const sz of [1.16, -1.16]) {
-      const sill = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.09, 0.16), frameMatT)
-      sill.position.set(0, 6.0, sz)
-      sill.castShadow = true
-      g.add(sill)
-    }
-    // small niche on the base course (alley side, -x)
-    T(new THREE.BoxGeometry(0.12, 0.9, 0.7).translate(-1.31, 2.0, 0.8), darkMat)
-
-    // two bronze bells hanging in the arch
-    const bellTex = makeRadialTexture(64, [
-      [0, 'rgba(120,90,50,0.9)'],
-      [0.7, 'rgba(90,64,34,0.9)'],
-      [1, 'rgba(60,40,20,0.9)']
-    ])
-    texAssets.push(bellTex)
-    const bronze = new THREE.MeshStandardMaterial({
-      map: bellTex, color: 0xcfa75f, roughness: 0.45, metalness: 0.4,
-      emissive: 0x6a4a24, emissiveIntensity: 0.75
-    })
-    const bellProfile = [
-      new THREE.Vector2(0.02, 0.9),
-      new THREE.Vector2(0.1, 0.88),
-      new THREE.Vector2(0.13, 0.8),
-      new THREE.Vector2(0.12, 0.72),
-      new THREE.Vector2(0.14, 0.6),
-      new THREE.Vector2(0.19, 0.45),
-      new THREE.Vector2(0.24, 0.34),
-      new THREE.Vector2(0.3, 0.26),
-      new THREE.Vector2(0.33, 0.2),
-      new THREE.Vector2(0.34, 0.14),
-      new THREE.Vector2(0.31, 0.1)
-    ]
-    const bellGeo = new THREE.LatheGeometry(bellProfile, 18)
-    const ironMat = new THREE.MeshStandardMaterial({ color: 0x3a3d42, metalness: 0.6, roughness: 0.5 })
-    if (!bells) bells = []
-    // shared yoke bar across the top of the arch
-    const yoke = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.08, 0.1), ironMat)
-    yoke.position.set(0, 7.4, 1.18)
-    g.add(yoke)
-    // two bells hanging from the yoke (pivot at the top so they swing naturally)
-    const makeBell = (xOff) => {
-      const bg = new THREE.Group()
-      bg.position.set(xOff, 7.4, 1.2)
-      const bell = new THREE.Mesh(bellGeo, bronze)
-      bell.position.y = -0.9
-      bell.castShadow = true
-      bg.add(bell)
-      g.add(bg)
-      bells.push({ group: bg })
-    }
-    makeBell(-0.34)
-    makeBell(0.34)
-    g.position.set(1.7, 0, -4.5)
-    scene.add(g)
-  }
-
-  // ---------- doors ----------
-
-  function createDoors() {
-    // blue glass door, left wall (front faces +x, into the alley)
-    const blueMat = new THREE.MeshStandardMaterial({ color: 0x1568b8, roughness: 0.5, metalness: 0.2 })
-    const doorG = new THREE.Group()
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.5, 1.5), blueMat)
-    frame.position.set(0, 1.25, 0)
-    doorG.add(frame)
-    const glass = new THREE.Mesh(
-      new THREE.BoxGeometry(0.06, 2.2, 1.2),
-      new THREE.MeshStandardMaterial({ color: 0x1c2a30, roughness: 0.15, metalness: 0.6, transparent: true, opacity: 0.8 })
-    )
-    glass.position.set(0.05, 1.2, 0)
-    doorG.add(glass)
-    // mullion on the glass
-    const mull = new THREE.Mesh(new THREE.BoxGeometry(0.02, 2.2, 0.05), blueMat)
-    mull.position.set(0.09, 1.2, 0)
-    doorG.add(mull)
-    const step = new THREE.Mesh(
-      new THREE.BoxGeometry(0.9, 0.16, 1.7),
-      new THREE.MeshStandardMaterial({ color: 0xd8d2c4, roughness: 0.8 })
-    )
-    step.position.set(0.45, 0.08, 0)
-    doorG.add(step)
-    const handle = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.02, 0.02, 0.3, 8),
-      new THREE.MeshStandardMaterial({ color: 0xd8c26a, metalness: 0.8, roughness: 0.3 })
-    )
-    handle.rotation.x = Math.PI / 2
-    handle.position.set(0.11, 1.1, 0.5)
-    doorG.add(handle)
-    doorG.position.set(-SIDE + 0.05, 0, 5.5)
-    doorG.traverse((o) => { o.castShadow = true })
-    scene.add(doorG)
-    // second blue door on the street-continuation (L5 inner face, seen from the street)
-    const doorG2 = doorG.clone()
-    doorG2.position.set(-SIDE + 0.05, 0, 13)
-    scene.add(doorG2)
-    // blue door on the far front face (L6, seen when the camera turns around)
-    const doorG3 = doorG.clone()
-    doorG3.rotation.y = -Math.PI / 2
-    doorG3.position.set(-4.0, 0, 23.45)
-    scene.add(doorG3)
-
-    // dark wood double door with iron grille, right wall (front faces -x)
-    const woodTex = toTex(makeWoodCanvas('#5a3a24'))
-    texAssets.push(woodTex)
-    const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.7, metalness: 0.05 })
-    const ironMat = new THREE.MeshStandardMaterial({ color: 0x23252a, roughness: 0.5, metalness: 0.7 })
-    const door2 = new THREE.Group()
-    const slab = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.7, 1.9), woodMat)
-    slab.position.y = 1.35
-    door2.add(slab)
-    for (let i = 0; i < 2; i++) {
-      const panel = new THREE.Mesh(new THREE.BoxGeometry(0.05, 2.3, 0.8), woodMat)
-      panel.position.set(-0.08, 1.35, i === 0 ? -0.48 : 0.48)
-      door2.add(panel)
-      for (let b = 0; b < 5; b++) {
-        const bar = new THREE.Mesh(new THREE.BoxGeometry(0.03, 2.2, 0.03), ironMat)
-        bar.position.set(-0.11, 1.35, (i === 0 ? -0.48 : 0.48) + (b - 2) * 0.18)
-        door2.add(bar)
-      }
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.03, 0.8), ironMat)
-      rail.position.set(-0.11, 2.2, i === 0 ? -0.48 : 0.48)
-      door2.add(rail)
-    }
-    const handle2 = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.015, 0.015, 0.25, 8),
-      new THREE.MeshStandardMaterial({ color: 0xc8b050, metalness: 0.8, roughness: 0.35 })
-    )
-    handle2.position.set(-0.13, 1.3, -0.1)
-    door2.add(handle2)
-    // stone threshold
-    const thr = new THREE.Mesh(
-      new THREE.BoxGeometry(0.5, 0.12, 2.1),
-      new THREE.MeshStandardMaterial({ color: 0x8a8378, roughness: 0.9 })
-    )
-    thr.position.set(-0.2, 0.06, 0)
-    thr.castShadow = true
-    door2.add(thr)
-    door2.position.set(SIDE - 0.05, 0, 3.0)
-    door2.traverse((o) => { o.castShadow = true })
-    scene.add(door2)
-  }
-
-  // ---------- blue arched gate + stone steps (ref2b) ----------
-
-  function createBlueGate() {
-    const g = new THREE.Group()
-    const GZ = 3
-    const blueMat = new THREE.MeshStandardMaterial({ color: 0x1c5fa6, roughness: 0.45, metalness: 0.2 })
-    const blueWoodTex = toTex(makeWoodCanvas('#1c5fa6'))
-    texAssets.push(blueWoodTex)
-    const gateMat = new THREE.MeshStandardMaterial({ map: blueWoodTex, roughness: 0.55, metalness: 0.1, color: 0xa6c4ec })
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x9a9284, roughness: 0.95 })
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x14181c, roughness: 0.9 })
-    const goldMat = new THREE.MeshStandardMaterial({ color: 0xd8c26a, metalness: 0.8, roughness: 0.3 })
-    // left wall faces +x (into the alley); steps run toward +x, gate face at local x = 0
-
-    // stone staircase: 3 steps rising toward a raised platform at the gate
-    const plat = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.6, 2.6), stoneMat)
-    plat.position.set(0.5, 0.3, GZ)
-    g.add(plat)
-    for (const [sx, sh] of [[1.2, 0.4], [1.6, 0.27], [2.0, 0.14]]) {
-      const s = new THREE.Mesh(new THREE.BoxGeometry(0.4, sh, 2.4), stoneMat)
-      s.position.set(sx, sh / 2, GZ)
-      g.add(s)
-    }
-    // dark recessed opening behind the gate (reads as a shadowed doorway)
-    const recess = new THREE.Mesh(new THREE.BoxGeometry(0.3, 3.4, 1.7), darkMat)
-    recess.position.set(-0.08, 1.7, GZ)
-    g.add(recess)
-    // blue double gate: rectangular body + semicircular top
-    const gateBody = new THREE.Mesh(new THREE.BoxGeometry(0.1, 2.5, 1.5), gateMat)
-    gateBody.position.set(0.12, 1.25, GZ)
-    g.add(gateBody)
-    const topShape = new THREE.Shape()
-    topShape.absarc(0, 0, 0.75, 0, Math.PI, false)
-    topShape.closePath()
-    const gateTop = new THREE.Mesh(new THREE.ShapeGeometry(topShape), gateMat)
-    gateTop.rotation.y = Math.PI / 2
-    gateTop.position.set(0.12, 2.5, GZ)
-    g.add(gateTop)
-    // center split (double doors) + gold handles
-    const split = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.5, 0.05), darkMat)
-    split.position.set(0.15, 1.25, GZ)
-    g.add(split)
-    for (const hz of [-0.2, 0.2]) {
-      const h = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), goldMat)
-      h.position.set(0.18, 1.15, GZ + hz)
-      g.add(h)
-    }
-    // blue arch frame: jambs + lintel + semicircular torus
-    for (const jz of [-0.82, 0.82]) {
-      const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.6, 0.2), blueMat)
-      jamb.position.set(0.02, 1.3, GZ + jz)
-      g.add(jamb)
-    }
-    const lintel = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.18, 1.84), blueMat)
-    lintel.position.set(0.02, 2.59, GZ)
-    g.add(lintel)
-    const arch = new THREE.Mesh(new THREE.TorusGeometry(0.82, 0.1, 8, 24, Math.PI), blueMat)
-    arch.rotation.y = Math.PI / 2
-    arch.position.set(0.02, 2.59, GZ)
-    g.add(arch)
-
-    // bougainvillea pots flanking the gate (ref2b)
-    const terraTex = toTex(makeTerracottaCanvas())
-    texAssets.push(terraTex)
-    const bractTex = toTex(makeBractCanvas())
-    texAssets.push(bractTex)
-    const potProfile = [
-      new THREE.Vector2(0.05, 0), new THREE.Vector2(0.16, 0.02), new THREE.Vector2(0.19, 0.1),
-      new THREE.Vector2(0.17, 0.24), new THREE.Vector2(0.2, 0.28), new THREE.Vector2(0.19, 0.3)
-    ]
-    const potGeo = new THREE.LatheGeometry(potProfile, 12)
-    const terraMat = new THREE.MeshStandardMaterial({ map: terraTex, roughness: 0.85 })
-    for (const pz of [GZ - 1.05, GZ + 1.05]) {
-      const p = new THREE.Mesh(potGeo, terraMat)
-      p.position.set(0.5, 0.6, pz)
-      p.scale.setScalar(1.1)
-      g.add(p)
-      const fol = new THREE.InstancedMesh(
-        new THREE.PlaneGeometry(0.34, 0.34),
-        new THREE.MeshStandardMaterial({ map: bractTex, alphaTest: 0.4, side: THREE.DoubleSide, color: 0xe0407a, roughness: 0.8 }),
-        50
-      )
-      const dd = new THREE.Object3D()
-      for (let i = 0; i < 50; i++) {
-        const v = new THREE.Vector3().randomDirection().multiplyScalar(0.45)
-        dd.position.set(0.5 + v.x, 0.95 + v.y, pz + v.z)
-        dd.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI)
-        dd.updateMatrix()
-        fol.setMatrixAt(i, dd.matrix)
-      }
-      fol.count = 50
-      fol.instanceMatrix.needsUpdate = true
-      fol.castShadow = true
-      g.add(fol)
-    }
-
-    g.position.set(-SIDE + 0.02, 0, 0)
-    g.traverse((o) => { if (o.isMesh) o.castShadow = true })
-    scene.add(g)
-  }
-
-  // ---------- small rooftop domes (ref2b) ----------
-
-  function createRooftopDomes() {
-    const goldMat = new THREE.MeshStandardMaterial({ color: 0xd8c26a, metalness: 0.7, roughness: 0.4 })
-    const addDome = (x, y, z, r, color) => {
-      const base = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 1.05, r * 1.12, 0.3, 20),
-        new THREE.MeshStandardMaterial({ color: 0xf0ece2, roughness: 0.9 })
-      )
-      base.position.set(x, y + 0.15, z)
-      base.castShadow = true
-      scene.add(base)
-      const dome = new THREE.Mesh(
-        new THREE.SphereGeometry(r, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2),
-        new THREE.MeshStandardMaterial({ color, roughness: 0.5, metalness: 0.1 })
-      )
-      dome.scale.y = 0.9
-      dome.position.set(x, y + 0.3, z)
-      dome.castShadow = true
-      scene.add(dome)
-      const fin = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.35, 8), goldMat)
-      fin.position.set(x, y + 0.3 + r * 0.9 + 0.08, z)
-      scene.add(fin)
-      const orb = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), goldMat)
-      orb.position.set(x, y + 0.3 + r * 0.9 + 0.3, z)
-      scene.add(orb)
-    }
-    addDome(4.85, 7.5, 5.5, 0.55, 0x2f6fb0)    // blue dome over the blue-gate house (R2)
-    addDome(-4.85, 8.5, 5.0, 0.5, 0xb0503a)    // red dome on L2
-    addDome(4.85, 12.0, -13.5, 0.5, 0xf0ece2)  // white dome on R3
-    addDome(-4.85, 12.0, 20.25, 0.5, 0x2f6fb0) // blue dome on L6
-  }
-
-  // ---------- side alleys: left (ref2a descending stairs) + right (ref3a cliff vista) ----------
-
-  function createSideAlleys() {
-    const plasterTex = toTex(makePlasterCanvas())
-    texAssets.push(plasterTex)
-    const plasterMat = new THREE.MeshStandardMaterial({ map: plasterTex, color: 0xffffff, roughness: 0.92 })
-    const stoneMat = new THREE.MeshStandardMaterial({ color: 0xd8d2c4, roughness: 0.9 })
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0xe6e0d2, roughness: 0.95 })
-
-    // ================= LEFT side alley (ref2a) =================
-    // opening in the left wall (L2a ends z=6.5, L5 starts z=9.5) -> gap z 6.5..9.5
-    // open corridor (ground) + curved descending stone stairs into a sunken terrace + blue door
-    const AX0 = -2.6, AX1 = -5.0, AZ0 = 6.5, AZ1 = 9.5   // corridor bounds
-    const ccx = (AX0 + AX1) / 2, ccz = (AZ0 + AZ1) / 2
-    const cpw = AX0 - AX1, cpz = AZ1 - AZ0
-    // corridor floor (ground level)
-    const cf = new THREE.Mesh(new THREE.PlaneGeometry(cpw, cpz), floorMat)
-    cf.rotation.x = -Math.PI / 2
-    cf.position.set(ccx, 0.02, ccz)
-    cf.receiveShadow = true
-    scene.add(cf)
-    // corridor walls (north z=9.5, south z=6.5), open to the sky
-    for (const wz of [AZ0, AZ1]) {
-      const w = new THREE.Mesh(new THREE.BoxGeometry(cpw, 3.2, 0.4, 6, 4, 1), plasterMat)
-      w.position.set(ccx, 1.6, wz)
-      w.castShadow = true; w.receiveShadow = true
-      scene.add(w)
-    }
-    // sunken terrace (trench) floor — matches the hole left in the base ground (x -10.5..-5, z 1.5..8.4)
-    const TRENCH = { x0: -10.5, x1: -5.0, z0: 1.5, z1: 8.4, y: -1.8 }
-    const tFloor = new THREE.Mesh(new THREE.PlaneGeometry(TRENCH.x1 - TRENCH.x0, TRENCH.z1 - TRENCH.z0), floorMat)
-    tFloor.rotation.x = -Math.PI / 2
-    tFloor.position.set((TRENCH.x0 + TRENCH.x1) / 2, TRENCH.y + 0.02, (TRENCH.z0 + TRENCH.z1) / 2)
-    tFloor.receiveShadow = true
-    scene.add(tFloor)
-    // trench walls (west x=-10.5 with door, north z=1.5, south z=8.4); east open to the corridor
-    const tw = (w, h, d, x, y, z) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d, 4, 4, 2), plasterMat)
-      m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true
-      scene.add(m)
-    }
-    const tH = 2.85, tcy = TRENCH.y + tH / 2
-    const tcx = (TRENCH.x0 + TRENCH.x1) / 2, tcz = (TRENCH.z0 + TRENCH.z1) / 2
-    tw(0.4, tH, TRENCH.z1 - TRENCH.z0, TRENCH.x0, tcy, tcz)   // west wall (door)
-    tw(TRENCH.x1 - TRENCH.x0, tH, 0.4, tcx, tcy, TRENCH.z0)   // north wall
-    tw(TRENCH.x1 - TRENCH.x0, tH, 0.4, tcx, tcy, TRENCH.z1)   // south wall
-    // curved descending stairs (corridor y=0 -> trench y=-1.8), run toward (-x, -z)
-    // solid stone mass: every step extends down to the trench floor
-    const ST_N = 9
-    const stYaw = Math.atan2(-3.5, -4.5)
-    for (let i = 0; i < ST_N; i++) {
-      const t = i / (ST_N - 1)
-      const sx = -5.0 - 3.5 * t
-      const sz = 7.5 - 4.5 * t
-      const top = TRENCH.y * t
-      const bot = TRENCH.y - 0.1
-      const h = Math.max(0.1, top - bot)
-      const step = new THREE.Mesh(new THREE.BoxGeometry(2.0, h, 0.8), stoneMat)
-      step.position.set(sx, bot + h / 2, sz)
-      step.rotation.y = stYaw
-      step.castShadow = true; step.receiveShadow = true
-      scene.add(step)
-    }
-    // blue arched door on the west wall
-    const dg = new THREE.Group()
-    const dFrame = new THREE.Mesh(new THREE.BoxGeometry(0.16, 2.1, 1.3), new THREE.MeshStandardMaterial({ color: 0x1c5fa6, roughness: 0.45, metalness: 0.2 }))
-    dFrame.position.set(0.2, 1.05, 0)
-    dg.add(dFrame)
-    const dTop = new THREE.Shape()
-    dTop.absarc(0, 0, 0.65, 0, Math.PI, false)
-    dTop.closePath()
-    const dArch = new THREE.Mesh(new THREE.ShapeGeometry(dTop), new THREE.MeshStandardMaterial({ color: 0x1c5fa6, roughness: 0.45, metalness: 0.2 }))
-    dArch.rotation.y = Math.PI / 2
-    dArch.position.set(0.2, 2.1, 0)
-    dg.add(dArch)
-    const dGlass = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.8, 1.0), new THREE.MeshStandardMaterial({ color: 0x16242c, roughness: 0.2, metalness: 0.5, transparent: true, opacity: 0.8 }))
-    dGlass.position.set(0.28, 0.95, 0)
-    dg.add(dGlass)
-    dg.position.set(TRENCH.x0, TRENCH.y, 4.5)
-    scene.add(dg)
-
-    // ================= RIGHT side alley (ref3a): cliffside vista =================
-    // opening in the right wall (R1a ends z=-8, R1b starts z=-4) -> gap z -8..-4
-    // short alley -> a raised cliff with a cascading white town, blue domes, bell tower + sea backdrop
-    const RX0 = 2.6, RX1 = 6.0, RZ0 = -10.5, RZ1 = -4   // alley bounds (open end faces the cliff court)
-    const rcx = (RX0 + RX1) / 2, rcz = (RZ0 + RZ1) / 2
-    const rw = RX1 - RX0, rz = RZ1 - RZ0
-    // alley floor
-    const rf = new THREE.Mesh(new THREE.PlaneGeometry(rw, rz), floorMat)
-    rf.rotation.x = -Math.PI / 2
-    rf.position.set(rcx, 0.02, rcz)
-    rf.receiveShadow = true
-    scene.add(rf)
-    // alley walls (north z=-8, south z=-4)
-    for (const wz of [RZ0, RZ1]) {
-      const w = new THREE.Mesh(new THREE.BoxGeometry(rw, 3.6, 0.4, 5, 4, 1), plasterMat)
-      w.position.set(rcx, 1.8, wz)
-      w.castShadow = true; w.receiveShadow = true
-      scene.add(w)
-    }
-    // the raised cliff (the vista platform) — warm stone, distinct from the white town
-    const CLIFFT = 5.0
-    const cliffMat = new THREE.MeshStandardMaterial({ color: 0xc3b89f, roughness: 0.95 })
-    const cliff = new THREE.Mesh(new THREE.BoxGeometry(7, CLIFFT, 20, 4, 2, 6), cliffMat)
-    cliff.position.set(11.5, CLIFFT / 2, -5)
-    cliff.castShadow = true; cliff.receiveShadow = true
-    scene.add(cliff)
-    // stepped terrace descending toward the alley so the town cascades (sheer wall is hidden)
-    const terrace = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.4, 8, 2, 1, 3), cliffMat)
-    terrace.position.set(7.3, 1.2, -6)
-    terrace.castShadow = true; terrace.receiveShadow = true
-    scene.add(terrace)
-    // solid stone steps from the alley floor up to the terrace
-    for (let i = 1; i <= 4; i++) {
-      const st = new THREE.Mesh(new THREE.BoxGeometry(0.45, 2.4 - 0.6 * i, 2.6, 1, 2, 2), cliffMat)
-      st.position.set(5.95 - 0.45 * i, (2.4 - 0.6 * i) / 2, -5.5)
-      st.castShadow = true; st.receiveShadow = true
-      scene.add(st)
-    }
-    // cascading white buildings on the cliff (different heights)
-    const bld = (w, h, d, x, y, z, mat = plasterMat) => {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d, 4, 4, 2), mat)
-      m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true
-      scene.add(m)
-    }
-    const domes = new THREE.MeshStandardMaterial({ color: 0x2f6fb0, roughness: 0.5, metalness: 0.1 })
-    const addVistaDome = (x, y, z, r) => {
-      const dome = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2), domes)
-      dome.position.set(x, y, z)
-      dome.castShadow = true
-      scene.add(dome)
-      const orb = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.6, roughness: 0.3 }))
-      orb.position.set(x, y + r + 0.06, z)
-      scene.add(orb)
-    }
-    const terraMat = new THREE.MeshStandardMaterial({ color: 0xc0622a, roughness: 0.85 })
-    const winMat = new THREE.MeshStandardMaterial({ color: 0x1d3a4a, roughness: 0.4, metalness: 0.3 })
-    // white town massing (cascading) with small dark windows on the alley-facing side
-    const addVistaHouse = (w, h, d, x, y, z) => {
-      bld(w, h, d, x, y, z)
-      const rows = Math.max(1, Math.floor(h / 1.3))
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < 2; c++) {
-          const win = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.55, 0.08), winMat)
-          win.position.set(x - w / 2 + 0.5 + c * (w - 1.0), y - h / 2 + 0.7 + r * 1.3, z - d / 2 - 0.02)
-          scene.add(win)
-        }
-      }
-    }
-    addVistaHouse(2.6, 3.5, 2.6, 9.5, CLIFFT + 1.75, -10)
-    addVistaHouse(2.6, 4.5, 3.0, 12, CLIFFT + 2.25, -7)
-    addVistaHouse(3.0, 5.5, 3.0, 14.5, CLIFFT + 2.75, -11)
-    addVistaHouse(2.6, 3.0, 2.6, 10.5, CLIFFT + 1.5, -13.5)
-    addVistaHouse(2.6, 4.0, 3.0, 13.5, CLIFFT + 2.0, -3.5)
-    addVistaHouse(2.4, 3.2, 2.4, 11.2, CLIFFT + 1.6, -4.2)
-    // small houses on the lower terrace (first tier seen from the alley)
-    addVistaHouse(2.2, 2.0, 2.2, 7.3, 2.4 + 1.0, -5.0)
-    addVistaHouse(2.0, 1.6, 2.0, 7.2, 2.4 + 0.8, -7.4)
-    // two blue domes
-    addVistaDome(12, CLIFFT + 4.5, -7, 0.95)
-    addVistaDome(14.5, CLIFFT + 5.5, -11, 1.05)
-    // orange (terracotta) bell tower
-    const tower = new THREE.Group()
-    const tBody = new THREE.Mesh(new THREE.BoxGeometry(1.4, 6.5, 1.4, 3, 6, 3), terraMat)
-    tBody.position.y = 3.25
-    tower.add(tBody)
-    const tTop = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.05, 0.7, 10), new THREE.MeshStandardMaterial({ color: 0xf0ece2, roughness: 0.8 }))
-    tTop.position.y = 6.85
-    tower.add(tTop)
-    const tDome = new THREE.Mesh(new THREE.SphereGeometry(0.9, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), domes)
-    tDome.position.y = 7.2
-    tower.add(tDome)
-    const tOrb = new THREE.Mesh(new THREE.SphereGeometry(0.08, 8, 6), new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.6, roughness: 0.3 }))
-    tOrb.position.y = 8.15
-    tower.add(tOrb)
-    // bell arch (dark opening) on the tower face toward the alley
-    const tArch = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.1, 0.3), new THREE.MeshStandardMaterial({ color: 0x2a1a10, roughness: 0.9 }))
-    tArch.position.set(0, 4.6, -0.72)
-    tower.add(tArch)
-    tower.position.set(14.6, CLIFFT, -4.5)
+    tower.geometry.computeVertexNormals()
+    tower.position.set(cx, H / 2, cz)
     tower.castShadow = true
+    tower.receiveShadow = true
     scene.add(tower)
-    // sea backdrop: a large vertical plane with sky + horizon + sea, behind the cliff
-    const seaTex = toTex(makeSeaBackCanvas())
-    texAssets.push(seaTex)
-    const seaBack = new THREE.Mesh(
-      new THREE.PlaneGeometry(50, 24),
-      new THREE.MeshStandardMaterial({ map: seaTex, roughness: 0.4, metalness: 0.0, fog: false })
-    )
-    seaBack.rotation.y = -Math.PI / 2
-    seaBack.position.set(21, 5, -5)
-    scene.add(seaBack)
+    // tower entrance on the plaza-facing (east) face: blue arch frame + wood door
+    const blind = new THREE.Mesh(archWallGeo(1.45, 2.3, 0.8, 1.75, 0.12), M.blue)
+    blind.position.set(cx + W / 2 + 0.06, 0, cz)
+    blind.rotation.y = Math.PI / 2
+    blind.castShadow = true
+    scene.add(blind)
+    const towerDoor = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.6, 0.72), new THREE.MeshStandardMaterial({ color: 0x14203a, roughness: 0.9 }))
+    towerDoor.position.set(cx + W / 2, 0.8, cz)
+    scene.add(towerDoor)
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(W + 0.14, 0.16, D + 0.14), M.white)
+    cap.position.set(cx, H + 0.08, cz)
+    cap.castShadow = true
+    scene.add(cap)
+
+    // belfry: corner posts + arched panels on each side
+    const B_H = 2.2
+    const posts = [
+      [cx - W / 2 + 0.22, cz - D / 2 + 0.22], [cx + W / 2 - 0.22, cz - D / 2 + 0.22],
+      [cx - W / 2 + 0.22, cz + D / 2 - 0.22], [cx + W / 2 - 0.22, cz + D / 2 - 0.22]
+    ]
+    for (const [px, pz] of posts) {
+      const p = new THREE.Mesh(new THREE.BoxGeometry(0.4, B_H, 0.4), M.white)
+      p.position.set(px, H + B_H / 2, pz)
+      p.castShadow = true
+      scene.add(p)
+    }
+    const archFaces = [
+      { x: cx, z: cz - D / 2, ry: 0 },
+      { x: cx, z: cz + D / 2, ry: Math.PI },
+      { x: cx - W / 2, z: cz, ry: Math.PI / 2 },
+      { x: cx + W / 2, z: cz, ry: -Math.PI / 2 }
+    ]
+    for (const f of archFaces) {
+      const a = new THREE.Mesh(archWallGeo(Math.min(W, D) - 0.3, B_H, 1.4, 1.75, 0.22), M.plaster)
+      a.position.set(f.x, H, f.z)
+      a.rotation.y = f.ry
+      a.castShadow = true
+      scene.add(a)
+    }
+
+    // dome cap + finial cross
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(1.35, 1.5, 0.5, 16), M.white)
+    drum.position.set(cx, H + B_H + 0.25, cz)
+    drum.castShadow = true
+    scene.add(drum)
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(1.35, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), M.dome)
+    dome.position.set(cx, H + B_H + 0.5, cz)
+    dome.castShadow = true
+    scene.add(dome)
+    const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.6, 0.05), M.white)
+    crossV.position.set(cx, H + B_H + 2.1, cz)
+    scene.add(crossV)
+    const crossH = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.05, 0.05), M.white)
+    crossH.position.set(cx, H + B_H + 2.18, cz)
+    scene.add(crossH)
+
+    // swinging bell inside the belfry
+    const bell = new THREE.Group()
+    const bellMat = new THREE.MeshStandardMaterial({ color: 0xc9a24b, roughness: 0.35, metalness: 0.75 })
+    const bellBody = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.0, 0.42), new THREE.Vector2(0.16, 0.4), new THREE.Vector2(0.22, 0.28),
+      new THREE.Vector2(0.26, 0.1), new THREE.Vector2(0.27, 0.0), new THREE.Vector2(0.24, -0.02)
+    ], 14), bellMat)
+    bell.add(bellBody)
+    const clapper = new THREE.Mesh(new THREE.SphereGeometry(0.045, 8, 6), bellMat)
+    clapper.position.y = -0.06
+    bell.add(clapper)
+    bell.position.set(cx, H + B_H - 0.55, cz)
+    scene.add(bell)
+    bells = [bell]
   }
 
-  // ---------- windows with hinged shutters ----------
+  // ---------- street archway (walk under it between plaza and entrance stretch) ----------
+
+  function createArchway() {
+    const arch = new THREE.Mesh(archWallGeo(SIDE * 2 + 0.6, 4.6, 3.3, 3.4, 0.7), M.plaster)
+    arch.position.set(0, 0, 3.0)
+    arch.castShadow = true
+    arch.receiveShadow = true
+    scene.add(arch)
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(SIDE * 2 + 0.72, 0.14, 0.82), M.white)
+    cap.position.set(0, 4.67, 3.0)
+    cap.castShadow = true
+    scene.add(cap)
+  }
+
+  // ---------- windows + doors dressing the walkway-facing walls ----------
 
   function createWindows() {
-    const woodTex = toTex(makeWoodCanvas('#7a4a2a'))
-    texAssets.push(woodTex)
-    const frameMat = new THREE.MeshStandardMaterial({ color: 0xf0ece2, roughness: 0.85 })
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0x22343c, roughness: 0.2, metalness: 0.5, transparent: true, opacity: 0.85 })
-    const slatMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xb06a44, roughness: 0.7 })
-
-    // hinged shutter: back + slats, hinged at x=0, opens toward the alley (-z local)
-    const makeShutter = (w, h, side) => {
-      const s = new THREE.Group()
-      const back = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.03), slatMat)
-      back.position.x = -side * w / 2
-      s.add(back)
-      const slats = Math.floor(h / 0.14)
-      for (let i = 0; i < slats; i++) {
-        const slat = new THREE.Mesh(new THREE.BoxGeometry(w - 0.06, 0.09, 0.045), slatMat)
-        slat.position.set(-side * (w / 2 - 0.03), -h / 2 + (i + 0.5) * (h / slats), -0.035)
-        slat.rotation.x = 0.5
-        s.add(slat)
-      }
-      s.position.x = side * (w / 2 - 0.02)
-      s.rotation.y = -side * (Math.random() < 0.25 ? 0.95 : 0.08)
-      return s
-    }
-
-    const makeWindow = (x, y, z, rotY, w = 0.9, h = 1.1, shut = true) => {
+    const addWindow = (px, py, pz, ry, opt = {}) => {
       const g = new THREE.Group()
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(w + 0.24, h + 0.24, 0.1), frameMat)
+      g.position.set(px, py, pz)
+      g.rotation.y = ry
+      // white reveal frame
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 1.52, 0.07), M.white)
+      frame.position.z = 0.0
+      frame.castShadow = true
       g.add(frame)
-      const glass = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.05), glassMat)
-      glass.position.z = -0.03
-      g.add(glass)
-      // mullion cross
-      const mv = new THREE.Mesh(new THREE.BoxGeometry(0.05, h, 0.02), frameMat)
-      mv.position.z = -0.06
-      g.add(mv)
-      const mh = new THREE.Mesh(new THREE.BoxGeometry(w, 0.05, 0.02), frameMat)
-      mh.position.z = -0.06
-      g.add(mh)
-      // sill (juts into the alley)
-      const sill = new THREE.Mesh(new THREE.BoxGeometry(w + 0.4, 0.08, 0.18), frameMat)
-      sill.position.set(0, -h / 2 - 0.04, -0.06)
-      g.add(sill)
-      if (shut) {
-        g.add(makeShutter(w, h, -1))
-        g.add(makeShutter(w, h, 1))
+      // dark recess
+      const recess = new THREE.Mesh(new THREE.BoxGeometry(0.94, 1.3, 0.1), new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.9 }))
+      recess.position.z = 0.05
+      g.add(recess)
+      // open shutters
+      const shutMat = opt.woodShutter ? M.wood : M.shutter
+      for (const side of [-1, 1]) {
+        const sh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 1.28, 0.05), shutMat)
+        sh.position.set(side * 0.72, 0, 0.12)
+        sh.rotation.y = side * -0.55
+        sh.castShadow = true
+        g.add(sh)
       }
-      g.position.set(x, y, z)
-      g.rotation.y = rotY
-      g.traverse((o) => { o.castShadow = true })
+      // lintel bar
+      const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.1, 0.12), M.white)
+      lintel.position.set(0, 0.82, 0.1)
+      g.add(lintel)
+      if (opt.planter) {
+        const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.22, 0.26, 10), M.terra)
+        pot.position.set(0, -0.92, 0.18)
+        pot.castShadow = true
+        g.add(pot)
+        for (let i = 0; i < 4; i++) {
+          const leaf = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.16), M.leaf)
+          leaf.position.set((Math.random() - 0.5) * 0.4, -0.72 + Math.random() * 0.12, 0.14 + (Math.random() - 0.5) * 0.2)
+          leaf.rotation.set(Math.random() * 0.8 - 0.4, Math.random() * Math.PI, Math.random() * 0.6 - 0.3)
+          g.add(leaf)
+        }
+      }
       scene.add(g)
     }
 
-    // left wall windows (face +x → rotY = -PI/2)
-    makeWindow(-SIDE + 0.02, 5.2, -2.5, -Math.PI / 2)
-    makeWindow(-SIDE + 0.02, 8.2, -6, -Math.PI / 2, 0.7, 0.85, false)
-    makeWindow(-SIDE + 0.02, 6.9, -7.5, -Math.PI / 2, 1.1, 1.3)
-    // upper window behind the bougainvillea (red shutters from the photo)
-    makeWindow(-SIDE + 0.02, 7.2, 5.5, -Math.PI / 2, 1.0, 1.2)
-    // right wall windows (face -x → rotY = +PI/2)
-    makeWindow(SIDE - 0.02, 5.0, -8.5, Math.PI / 2)
-    makeWindow(SIDE - 0.02, 3.4, -10.5, Math.PI / 2, 0.7, 0.7, false)
-
-    // windows on the street-continuation buildings behind the camera (+z)
-    makeWindow(-SIDE + 0.02, 5.0, 12, -Math.PI / 2)
-    makeWindow(-SIDE + 0.02, 5.0, 14.5, -Math.PI / 2, 0.8, 1.0)
-    makeWindow(-SIDE + 0.02, 4.5, 19, -Math.PI / 2)
-    makeWindow(-SIDE + 0.02, 7.6, 21.5, -Math.PI / 2, 0.8, 1.0, false)
-    makeWindow(SIDE - 0.02, 4.2, 11, Math.PI / 2)
-    makeWindow(SIDE - 0.02, 4.2, 13.5, Math.PI / 2, 0.8, 1.0)
-    makeWindow(SIDE - 0.02, 5.0, 18.5, Math.PI / 2)
-    makeWindow(SIDE - 0.02, 7.2, 21, Math.PI / 2, 0.8, 1.0, false)
-    makeWindow(-SIDE + 0.02, 4.8, 26, -Math.PI / 2)
-    makeWindow(-SIDE + 0.02, 4.8, 28.5, -Math.PI / 2, 0.8, 1.0)
-    makeWindow(SIDE - 0.02, 4.5, 25.5, Math.PI / 2)
-    makeWindow(SIDE - 0.02, 4.5, 27.8, Math.PI / 2, 0.8, 1.0)
-    // front faces (facing +z, seen when the camera turns around) → rotY = PI
-    makeWindow(-4.0, 5.0, 23.5, Math.PI, 1.0, 1.2)
-    makeWindow(4.0, 5.5, 23.0, Math.PI)
-    makeWindow(-4.0, 7.8, 20.25, Math.PI, 0.7, 0.9, false)
-    makeWindow(4.2, 5.0, 29.05, Math.PI, 1.0, 1.2)
-
-    // arched-top window above the wooden door (photo detail)
-    {
+    const addDoor = (px, py, pz, ry, mat = M.woodDark) => {
       const g = new THREE.Group()
-      const fr = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.7, 0.1), frameMat)
-      g.add(fr)
-      const ar = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.25, 0.25, 0.1, 14, 1, false, 0, Math.PI).rotateZ(Math.PI / 2).rotateY(Math.PI / 2),
-        frameMat
-      )
-      ar.position.y = 0.35
-      g.add(ar)
-      const gl = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.6, 0.05), glassMat)
-      gl.position.z = -0.04
-      g.add(gl)
-      g.position.set(SIDE - 0.05, 4.1, 3.0)
-      g.rotation.y = Math.PI / 2
-      g.traverse((o) => { o.castShadow = true })
+      g.position.set(px, py, pz)
+      g.rotation.y = ry
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.42, 2.34, 0.1), M.white)
+      g.add(frame)
+      const leaf = new THREE.Mesh(new THREE.BoxGeometry(1.14, 2.14, 0.09), mat)
+      leaf.position.z = 0.04
+      leaf.castShadow = true
+      g.add(leaf)
+      const knob = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.4, metalness: 0.6 }))
+      knob.position.set(0.42, 0, 0.1)
+      g.add(knob)
       scene.add(g)
     }
 
-    // small cross-shaped vent on the far right courtyard wall (photo detail)
-    {
-      const vMat = new THREE.MeshStandardMaterial({ color: 0x3a3c40, roughness: 0.8 })
-      const cv = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.5, 0.06), vMat)
-      cv.position.set(1.9, 5.2, -15.0)
-      scene.add(cv)
-      const ch = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.4), vMat)
-      ch.position.set(1.9, 5.32, -15.0)
-      scene.add(ch)
+    // left column faces (+x), street side
+    for (const [z, y, opt] of [
+      [-17.8, 3.2, {}], [-14.2, 4.6, { planter: true }], [-9.6, 3.4, { woodShutter: true }],
+      [2.6, 3.0, { planter: true }], [9.8, 3.4, {}], [15.2, 4.2, { planter: true }],
+      [21.4, 3.2, { woodShutter: true }], [27.0, 4.6, {}], [31.8, 3.4, { planter: true }]
+    ]) {
+      addWindow(-2.72, y, z, Math.PI / 2, opt)
     }
+    // plaza west wall faces (+x)
+    addWindow(-6.52, 3.6, -4.6, Math.PI / 2, { planter: true })
+    addWindow(-6.52, 5.9, 0.4, Math.PI / 2, {})
+    addWindow(-6.52, 4.3, -6.4, Math.PI / 2, { planter: true })
+    addDoor(-6.52, 1.1, -1.6, Math.PI / 2, M.wood)
+    // left alley dead end: blue door + window above
+    addDoor(-7.0 + 0.02, 1.12, 6.3, Math.PI / 2, M.blue)
+    addWindow(-7.02, 3.9, 6.3, Math.PI / 2, { woodShutter: true })
+
+    // right column faces (-x), street side
+    for (const [z, y, opt] of [
+      [-16.8, 3.4, { planter: true }], [-12.4, 4.2, {}], [-6.8, 3.2, { woodShutter: true }],
+      [2.4, 3.0, {}], [8.4, 3.8, { planter: true }], [14.6, 3.2, { woodShutter: true }],
+      [20.6, 4.4, {}], [26.4, 3.4, { planter: true }], [31.6, 4.0, {}]
+    ]) {
+      addWindow(2.72, y, z, -Math.PI / 2, opt)
+    }
+    // right alley: wood door on the south wall face + window on the north wall
+    addDoor(4.4, 1.08, -0.8 - 0.02, Math.PI, M.wood)
+    addWindow(5.8, 2.7, -3.2 + 0.02, 0, { planter: true })
+
+    // sea terrace framing walls
+    addWindow(9.0, 3.0, -8 + 0.02, 0, { planter: true })
+    addWindow(11.6, 3.7, -8 + 0.02, 0, { woodShutter: true })
+    addWindow(9.2, 2.9, 2.5 - 0.02, Math.PI, { planter: true })
+    addWindow(11.5, 3.5, 2.5 - 0.02, Math.PI, {})
+    // terrace taverna door
+    addDoor(8.2, 1.1, 2.5 - 0.02, Math.PI, M.woodDark)
   }
 
-  // ---------- bougainvillea ----------
+  // ---------- bougainvillea: trunk + instanced bract/leaf cards with GPU sway ----------
 
-  // GPU wind sway for instanced petal/leaf materials
   function addSway(material) {
     material.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = { value: 0 }
@@ -1814,78 +1438,41 @@ export function useCycladesScene(containerRef) {
     }
   }
 
-  function createBougainvillea() {
+  function createBougainvilleaAt(bx, bz, rotY, scale, height) {
     const g = new THREE.Group()
+    g.position.set(bx, 0, bz)
+    g.rotation.y = rotY
+    // planter pot at the base so the vine reads as planted, not wild
+    const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.34 * scale, 0.26 * scale, 0.5 * scale, 10), M.terra)
+    pot.position.y = 0.25 * scale
+    pot.castShadow = true
+    g.add(pot)
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b5744, roughness: 0.95 })
-    // gnarled trunk in the left foreground, rising past the blue door
     const pts = [
-      new THREE.Vector3(-1.5, 0.2, 9.0),
-      new THREE.Vector3(-1.42, 1.5, 8.7),
-      new THREE.Vector3(-1.5, 2.8, 9.3),
-      new THREE.Vector3(-1.36, 4.2, 8.8),
-      new THREE.Vector3(-1.44, 5.8, 9.2),
-      new THREE.Vector3(-1.3, 7.8, 8.9)
+      new THREE.Vector3(0, 0.2, 0),
+      new THREE.Vector3(0.1, height * 0.25, -0.25),
+      new THREE.Vector3(-0.05, height * 0.5, 0.2),
+      new THREE.Vector3(0.12, height * 0.75, -0.15),
+      new THREE.Vector3(0, height, 0)
     ]
     const curve = new THREE.CatmullRomCurve3(pts)
-    const trunk = new THREE.Mesh(new THREE.TubeGeometry(curve, 32, 0.13, 8, false), trunkMat)
+    const trunk = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.11 * scale, 8, false), trunkMat)
     trunk.castShadow = true
     g.add(trunk)
-    // root flare at the base
-    const flare = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.5, 8), trunkMat)
-    flare.scale.set(1, 1, 1.6)
-    flare.position.set(-1.5, 0.12, 9.0)
-    flare.castShadow = true
-    g.add(flare)
-    // a couple of low side branches hugging the wall
-    for (const [by, bx, bz] of [[1.2, -0.5, 0.3], [2.4, -0.7, -0.4]]) {
-      const bp = curve.getPointAt(by / 8)
-      const side = new THREE.Mesh(
-        new THREE.TubeGeometry(new THREE.CatmullRomCurve3([
-          bp, bp.clone().add(new THREE.Vector3(bx, 0.4, bz))
-        ]), 8, 0.09, 6, false), trunkMat
-      )
-      side.castShadow = true
-      g.add(side)
-    }
 
-    // branches reaching out over the alley
-    const branchDirs = [
-      new THREE.Vector3(1, 0.5, 0.4), new THREE.Vector3(0.7, 0.7, -0.5),
-      new THREE.Vector3(0.4, 0.9, 0.8), new THREE.Vector3(0.9, 0.3, -0.8)
-    ]
-    const branchEnds = []
-    for (let i = 0; i < 4; i++) {
-      const t = 0.55 + i * 0.13
-      const p = curve.getPointAt(t)
-      const dir = branchDirs[i].clone().normalize()
-      const bc = new THREE.CatmullRomCurve3([
-        p,
-        p.clone().add(dir.clone().multiplyScalar(1.4)),
-        p.clone().add(dir.clone().multiplyScalar(3.0)).add(new THREE.Vector3(0.4, 0.8, (Math.random() - 0.5)))
-      ])
-      const br = new THREE.Mesh(new THREE.TubeGeometry(bc, 12, Math.max(0.03, 0.05 - i * 0.006), 6, false), trunkMat)
-      br.castShadow = true
-      g.add(br)
-      branchEnds.push(bc.getPoint(1))
+    // canopy centers hugging the wall + draping outward
+    const centers = [{ x: 0.3, y: height - 0.9, z: 0.1, r: 1.5 * scale }]
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2
+      centers.push({
+        x: Math.cos(a) * 1.0 * scale + 0.2,
+        y: height * (0.5 + Math.random() * 0.35),
+        z: Math.sin(a) * 1.0 * scale,
+        r: (0.9 + Math.random() * 0.5) * scale
+      })
     }
-    const apex = curve.getPoint(1)
-
-    // canopy centers: hugging the left wall + draping down into the alley (like the photo)
-    const centers = []
-    const push = (x, y, z, r) => centers.push({ x, y, z, r })
-    push(apex.x + 0.5, apex.y - 1.6, apex.z, 1.9)
-    for (const e of branchEnds) push(Math.min(e.x, 0.5), e.y - 0.6, e.z, 1.2)
-    push(-1.9, 6.6, 8.0, 1.9)
-    push(-1.4, 5.2, 9.6, 1.7)
-    push(-0.7, 5.8, 8.4, 2.0)
-    push(-0.2, 4.4, 9.2, 1.6)
-    push(-1.7, 3.8, 10.0, 1.4)
-    push(-0.9, 3.4, 8.6, 1.4)
-    push(-2.1, 4.8, 9.0, 1.5)
-    push(0.1, 4.8, 9.6, 1.4)
     const rSum = centers.reduce((s, c) => s + c.r, 0)
 
-    // petal bracts: instanced textured quads with per-instance magenta variation
     const bractTex = toTex(makeBractCanvas())
     const leafTex = toTex(makeLeafCanvas())
     texAssets.push(bractTex, leafTex)
@@ -1894,9 +1481,8 @@ export function useCycladesScene(containerRef) {
       emissive: 0xd8207a, emissiveIntensity: 0.18
     })
     addSway(bractMat)
-    const PETALS = 7200
-    const bractGeo = new THREE.PlaneGeometry(0.15, 0.15)
-    const bracts = new THREE.InstancedMesh(bractGeo, bractMat, PETALS)
+    const PETALS = 2600
+    const bracts = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.15, 0.15), bractMat, PETALS)
     bracts.castShadow = true
     const dummy = new THREE.Object3D()
     const col = new THREE.Color()
@@ -1930,12 +1516,10 @@ export function useCycladesScene(containerRef) {
     if (bracts.instanceColor) bracts.instanceColor.needsUpdate = true
     g.add(bracts)
 
-    // leaf layer under the flowers
     const leafMat = new THREE.MeshStandardMaterial({ map: leafTex, alphaTest: 0.4, side: THREE.DoubleSide, roughness: 0.8 })
     addSway(leafMat)
-    const LEAVES = 1200
+    const LEAVES = 450
     const leaves = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.1, 0.1), leafMat, LEAVES)
-    leaves.castShadow = true
     let li = 0
     for (const c of centers) {
       const share = Math.floor(LEAVES * (c.r / rSum))
@@ -1963,816 +1547,183 @@ export function useCycladesScene(containerRef) {
     scene.add(g)
   }
 
-  // ---------- props ----------
+  function createBougainvillea() {
+    // flanking the street archway, hugging the building faces
+    createBougainvilleaAt(2.62, 4.4, -Math.PI / 2, 0.85, 4.6)
+    createBougainvilleaAt(-2.62, 2.4, Math.PI / 2, 0.8, 4.4)
+    // over the blue door at the left alley dead end
+    createBougainvilleaAt(-7.1, 6.3, Math.PI / 2, 1.0, 5.2)
+    // terrace south wall corner
+    createBougainvilleaAt(8.0, 2.3, Math.PI, 0.85, 4.0)
+  }
+
+  // ---------- props: bench, lantern, topiaries, sign, votive lamp, amphora ----------
 
   function createProps() {
-    // stone patch on the right wall (the T-shaped one from the photo)
-    const stoneTex = toTex(makeStonePatchCanvas())
-    texAssets.push(stoneTex)
-    const patch = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.4, 3.2, 8, 18),
-      new THREE.MeshStandardMaterial({ map: stoneTex, bumpMap: stoneTex, bumpScale: 0.3, roughness: 0.95 })
-    )
-    {
-      const pos = patch.geometry.attributes.position
-      for (let i = 0; i < pos.count; i++) pos.setZ(i, pos.getZ(i) + (Math.random() - 0.5) * 0.03)
-      patch.geometry.computeVertexNormals()
+    // terrace bench facing the sea
+    const bench = new THREE.Group()
+    bench.position.set(12.35, 0, -2.75)
+    bench.rotation.y = -Math.PI / 2
+    for (const dy of [0.42, 0.55]) {
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.06, 0.4), M.wood)
+      slat.position.y = dy
+      slat.castShadow = true
+      bench.add(slat)
     }
-    patch.position.set(SIDE - 0.03, 2.6, -1.2)
-    patch.rotation.y = -Math.PI / 2
-    scene.add(patch)
-
-    // white balustrade: on the courtyard gap edges + courtyard back wall
-    const balMat = new THREE.MeshStandardMaterial({ color: 0xf2efe6, roughness: 0.85 })
-    const balusterProfile = [
-      new THREE.Vector2(0.06, 0), new THREE.Vector2(0.075, 0.05), new THREE.Vector2(0.05, 0.12),
-      new THREE.Vector2(0.065, 0.2), new THREE.Vector2(0.05, 0.28), new THREE.Vector2(0.07, 0.34),
-      new THREE.Vector2(0.055, 0.4)
-    ]
-    const balusterGeo = new THREE.LatheGeometry(balusterProfile, 10)
-    const railMat = balMat
-    const addBalustrade = (x0, z0, x1, z1, y, n) => {
-      const m = new THREE.InstancedMesh(balusterGeo, railMat, n)
-      const d = new THREE.Object3D()
-      for (let i = 0; i < n; i++) {
-        const t = i / (n - 1)
-        d.position.set(x0 + (x1 - x0) * t, y, z0 + (z1 - z0) * t)
-        d.rotation.set(0, 0, 0)
-        d.scale.setScalar(1)
-        d.updateMatrix()
-        m.setMatrixAt(i, d.matrix)
-      }
-      m.count = n
-      m.instanceMatrix.needsUpdate = true
-      m.castShadow = true
-      scene.add(m)
-      const len = Math.hypot(x1 - x0, z1 - z0)
-      const rail = new THREE.Mesh(new THREE.BoxGeometry(len + 0.1, 0.07, 0.09), railMat)
-      rail.position.set((x0 + x1) / 2, y + 0.42, (z0 + z1) / 2)
-      if (Math.abs(x1 - x0) > Math.abs(z1 - z0)) rail.rotation.y = 0
-      else rail.rotation.y = Math.PI / 2
-      rail.castShadow = true
-      scene.add(rail)
+    const back = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.5, 0.06), M.wood)
+    back.position.set(0, 0.78, -0.18)
+    back.rotation.x = -0.15
+    back.castShadow = true
+    bench.add(back)
+    for (const sx of [-0.72, 0.72]) {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.44, 0.36), M.plasterDark)
+      leg.position.set(sx, 0.22, 0)
+      leg.castShadow = true
+      bench.add(leg)
     }
-    // cliff-edge balustrade: low stone base + white balusters overlooking the sea
-    const cliffBase = new THREE.Mesh(
-      new THREE.BoxGeometry(11.4, 0.5, 0.16),
-      new THREE.MeshStandardMaterial({ color: 0xd8d2c2, roughness: 0.9 })
-    )
-    cliffBase.position.set(0, 0.25, -19.85)
-    cliffBase.castShadow = true
-    cliffBase.receiveShadow = true
-    scene.add(cliffBase)
-    addBalustrade(-5.45, -19.85, 5.45, -19.85, 0.5, 17)
-
-    // terracotta pot + topiary on a pedestal (right side, photo)
-    const terraTex = toTex(makeTerracottaCanvas())
-    texAssets.push(terraTex)
-    const terraMat = new THREE.MeshStandardMaterial({ map: terraTex, roughness: 0.85 })
-    const potProfile = [
-      new THREE.Vector2(0.05, 0), new THREE.Vector2(0.16, 0.02), new THREE.Vector2(0.19, 0.1),
-      new THREE.Vector2(0.17, 0.24), new THREE.Vector2(0.2, 0.28), new THREE.Vector2(0.19, 0.3)
-    ]
-    const potGeo = new THREE.LatheGeometry(potProfile, 14)
-    const leafTex = toTex(makeLeafCanvas())
-    texAssets.push(leafTex)
-    const topMat = new THREE.MeshStandardMaterial({
-      map: leafTex, alphaTest: 0.4, side: THREE.DoubleSide, color: 0x3f7a45, roughness: 0.8
-    })
-    const addPottedTree = (x, y, z, s = 1) => {
-      const p = new THREE.Mesh(potGeo, terraMat)
-      p.position.set(x, y, z)
-      p.scale.setScalar(s)
-      p.castShadow = true
-      scene.add(p)
-      const stem = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.02, 0.03, 0.7, 6),
-        new THREE.MeshStandardMaterial({ color: 0x4a3a2a, roughness: 0.9 })
-      )
-      stem.position.set(x, y + 0.55 * s, z)
-      stem.castShadow = true
-      scene.add(stem)
-      const tuft = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.3, 0.3), topMat, 60)
-      const d = new THREE.Object3D()
-      for (let i = 0; i < 60; i++) {
-        const v = new THREE.Vector3().randomDirection().multiplyScalar(0.28)
-        d.position.set(x + v.x, y + 0.85 * s + v.y, z + v.z)
-        d.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI)
-        d.updateMatrix()
-        tuft.setMatrixAt(i, d.matrix)
-      }
-      tuft.count = 60
-      tuft.instanceMatrix.needsUpdate = true
-      tuft.castShadow = true
-      scene.add(tuft)
-    }
-    // pedestal + potted topiary beside the bench (photo)
-    const pedestal = new THREE.Mesh(
-      new THREE.BoxGeometry(0.8, 0.5, 0.8),
-      new THREE.MeshStandardMaterial({ color: 0xf0ece2, roughness: 0.9 })
-    )
-    pedestal.position.set(2.0, 0.25, -2.6)
-    pedestal.castShadow = true
-    scene.add(pedestal)
-    addPottedTree(2.0, 0.5, -2.6, 1.0)
-
-    // black wall lantern (right wall, photo)
-    const ironMat = new THREE.MeshStandardMaterial({ color: 0x1c1e22, roughness: 0.45, metalness: 0.7 })
-    const lan = new THREE.Group()
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.26, 0.14), ironMat)
-    lan.add(body)
-    const glassBox = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.18, 0.08),
-      new THREE.MeshStandardMaterial({ color: 0x3a3020, emissive: 0xffb050, emissiveIntensity: 0.35, roughness: 0.3 })
-    )
-    lan.add(glassBox)
-    const cap = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.1, 4), ironMat)
-    cap.position.y = 0.18
-    lan.add(cap)
-    const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.2), ironMat)
-    bracket.position.set(0, 0.05, 0.12)
-    lan.add(bracket)
-    lan.position.set(SIDE - 0.08, 3.9, 0.5)
-    lan.rotation.y = -Math.PI / 2
-    lan.traverse((o) => { o.castShadow = true })
-    scene.add(lan)
-
-    // stone bench along the right wall
-    const bench = new THREE.Mesh(
-      new THREE.BoxGeometry(0.9, 0.45, 3.4),
-      new THREE.MeshStandardMaterial({ color: 0xb8b2a4, roughness: 0.9 })
-    )
-    bench.position.set(SIDE - 0.55, 0.225, 0.9)
-    bench.castShadow = true
-    bench.receiveShadow = true
     scene.add(bench)
 
-    // window box with red geraniums under the left window
-    {
-      const box = new THREE.Mesh(
-        new THREE.BoxGeometry(0.28, 0.22, 0.9),
-        new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.8 })
-      )
-      box.position.set(-SIDE + 0.28, 4.35, -2.5)
-      box.castShadow = true
-      scene.add(box)
-      const bloomMat = new THREE.MeshStandardMaterial({ color: 0xe84a5a, roughness: 0.6 })
-      const N = 14
-      const blooms = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.05, 1), bloomMat, N)
-      const d = new THREE.Object3D()
-      for (let i = 0; i < N; i++) {
-        d.position.set(-SIDE + 0.28 + (Math.random() - 0.5) * 0.16, 4.5 + Math.random() * 0.08, -2.5 + (Math.random() - 0.5) * 0.8)
-        d.updateMatrix()
-        blooms.setMatrixAt(i, d.matrix)
-      }
-      blooms.count = N
-      blooms.instanceMatrix.needsUpdate = true
-      scene.add(blooms)
-    }
-
-    // street-continuation dressing (behind the camera, +z): potted topiaries + a bench
-    addPottedTree(2.0, 0, 12, 1.0)
-    addPottedTree(-2.0, 0, 14.5, 0.9)
-    addPottedTree(1.8, 0, 19, 1.1)
-    addPottedTree(-2.1, 0, 21, 0.9)
-    addPottedTree(2.1, 0, 25.5, 1.0)
-    addPottedTree(-1.9, 0, 28, 0.9)
-    const bench2 = new THREE.Mesh(
-      new THREE.BoxGeometry(0.9, 0.45, 3.2),
-      new THREE.MeshStandardMaterial({ color: 0xb8b2a4, roughness: 0.9 })
+    // terrace lantern post
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 2.5, 8), M.woodDark)
+    post.position.set(12.55, 1.25, 1.6)
+    post.castShadow = true
+    scene.add(post)
+    const lantern = new THREE.Mesh(
+      new THREE.BoxGeometry(0.28, 0.34, 0.28),
+      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.4 })
     )
-    bench2.position.set(-SIDE + 0.55, 0.225, 16.5)
-    bench2.castShadow = true
-    bench2.receiveShadow = true
-    scene.add(bench2)
+    lantern.position.set(12.55, 2.62, 1.6)
+    scene.add(lantern)
+    const capT = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.16, 4), M.woodDark)
+    capT.position.set(12.55, 2.86, 1.6)
+    capT.rotation.y = Math.PI / 4
+    scene.add(capT)
 
-    // potted pink bougainvillea near the street-continuation (colour when looking back)
-    {
-      const bractMat = new THREE.MeshStandardMaterial({ color: 0xd8207a, roughness: 0.7, side: THREE.DoubleSide, emissive: 0xd8207a, emissiveIntensity: 0.15 })
-      const addPotBougain = (x, z, s = 1) => {
-        const p = new THREE.Mesh(potGeo, terraMat)
-        p.position.set(x, 0, z)
-        p.scale.setScalar(s * 1.3)
-        p.castShadow = true
-        scene.add(p)
-        const N = 120
-        const blooms = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.12 * s, 0.12 * s), bractMat, N)
-        const d = new THREE.Object3D()
-        const col = new THREE.Color()
-        for (let i = 0; i < N; i++) {
-          const v = new THREE.Vector3().randomDirection().multiplyScalar(0.4 * s)
-          d.position.set(x + v.x, 0.7 * s + v.y, z + v.z)
-          d.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI)
-          d.scale.setScalar(0.8 + Math.random() * 0.6)
-          d.updateMatrix()
-          blooms.setMatrixAt(i, d.matrix)
-          col.setHSL(0.91 + Math.random() * 0.06, 0.85, 0.45 + Math.random() * 0.25)
-          blooms.setColorAt(i, col)
-        }
-        blooms.count = N
-        blooms.instanceMatrix.needsUpdate = true
-        if (blooms.instanceColor) blooms.instanceColor.needsUpdate = true
-        blooms.castShadow = true
-        scene.add(blooms)
-      }
-      addPotBougain(2.0, 13, 1)
-      addPotBougain(-2.0, 20, 1.1)
-      addPotBougain(2.0, 26.5, 1)
-    }
+    // votive oil lamp + shelf on the right alley wall (with flickering flame)
+    const lampMat = new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.5, metalness: 0.3 })
+    const lamp = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.02, 0), new THREE.Vector2(0.09, 0.015), new THREE.Vector2(0.11, 0.05),
+      new THREE.Vector2(0.09, 0.07), new THREE.Vector2(0.05, 0.075), new THREE.Vector2(0.045, 0.1)
+    ], 12), lampMat)
+    lamp.position.set(6.3, 1.78, -3.12)
+    lamp.castShadow = true
+    scene.add(lamp)
+    const flame = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 6), new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffa040, emissiveIntensity: 2.4 }))
+    flame.position.set(6.3, 1.9, -3.12)
+    flame.userData.i = 0
+    scene.add(flame)
+    flames = [flame]
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.6), new THREE.MeshStandardMaterial({ color: 0x9a9284, roughness: 0.95 }))
+    shelf.position.set(6.3, 1.75, -3.14)
+    shelf.castShadow = true
+    scene.add(shelf)
 
-    // laundry line crossing the alley: sagging rope + swaying sheets/towels
-    {
-      const ropeMat = new THREE.MeshStandardMaterial({ color: 0x9a8a6a, roughness: 0.9 })
-      const sag = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(-SIDE + 0.08, 3.35, 7.2),
-        new THREE.Vector3(0, 3.02, 7.4),
-        new THREE.Vector3(SIDE - 0.08, 3.32, 7.6)
-      ])
-      const rope = new THREE.Mesh(new THREE.TubeGeometry(sag, 20, 0.014, 6, false), ropeMat)
-      rope.castShadow = true
-      scene.add(rope)
-      for (const [ax, ay, az] of [[-SIDE + 0.03, 3.35, 7.2], [SIDE - 0.03, 3.32, 7.6]]) {
-        const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.14, 6), ironMat)
-        pin.rotation.z = Math.PI / 2
-        pin.position.set(ax, ay, az)
-        scene.add(pin)
-      }
-      const clothMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, side: THREE.DoubleSide })
-      addSway(clothMat)
-      const cloths = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), clothMat, 6)
-      const dl = new THREE.Object3D()
-      const cl = new THREE.Color()
-      const palette = [0xf6f4ec, 0x3f7fb8, 0xf6f4ec, 0xd85a5a, 0xf6f4ec, 0x6fae7a]
-      for (let i = 0; i < 6; i++) {
-        const t = 0.12 + (i / 5) * 0.76
-        const p = sag.getPointAt(t)
-        const w = 0.34 + Math.random() * 0.16
-        const hgt = i % 2 === 0 ? 0.46 : 0.85
-        dl.position.set(p.x, p.y - hgt / 2 - 0.02, p.z)
-        dl.rotation.set(0, 0.18 + Math.random() * 0.2, 0)
-        dl.scale.set(w, hgt, 1)
-        dl.updateMatrix()
-        cloths.setMatrixAt(i, dl.matrix)
-        cl.setHex(palette[i])
-        cloths.setColorAt(i, cl)
-      }
-      cloths.count = 6
-      cloths.instanceMatrix.needsUpdate = true
-      if (cloths.instanceColor) cloths.instanceColor.needsUpdate = true
-      cloths.castShadow = true
-      scene.add(cloths)
-    }
-
-    // bicycle parked by the bench
-    {
-      const bike = new THREE.Group()
-      const paint = new THREE.MeshStandardMaterial({ color: 0x3f6f8a, roughness: 0.45, metalness: 0.3 })
-      const steel = new THREE.MeshStandardMaterial({ color: 0x9aa0a4, roughness: 0.4, metalness: 0.7, side: THREE.DoubleSide })
-      const tireMat = new THREE.MeshStandardMaterial({ color: 0x23252a, roughness: 0.9 })
-      for (const wx of [-0.55, 0.55]) {
-        const wt = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.028, 8, 24), tireMat)
-        wt.rotation.y = Math.PI / 2
-        wt.position.set(wx, 0.32, 0)
-        bike.add(wt)
-        const disc = new THREE.Mesh(new THREE.CircleGeometry(0.3, 12), steel)
-        disc.rotation.y = Math.PI / 2
-        disc.position.set(wx, 0.32, 0)
-        bike.add(disc)
-      }
-      const tube = (a, b, r) => {
-        const dir = new THREE.Vector3().subVectors(b, a)
-        const len = dir.length()
-        const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 6), paint)
-        m.position.copy(a).addScaledVector(dir, 0.5)
-        m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize())
-        bike.add(m)
-        return m
-      }
-      const P = (x, y) => new THREE.Vector3(x, y, 0)
-      tube(P(-0.55, 0.32), P(-0.12, 0.78), 0.02)
-      tube(P(-0.12, 0.78), P(-0.02, 0.32), 0.02)
-      tube(P(-0.12, 0.78), P(0.32, 0.72), 0.018)
-      tube(P(0.32, 0.72), P(0.55, 0.32), 0.018)
-      tube(P(-0.02, 0.32), P(0.32, 0.72), 0.02)
-      tube(P(-0.02, 0.32), P(0.55, 0.32), 0.016)
-      tube(P(0.32, 0.72), P(0.34, 0.86), 0.016)
-      const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.05, 0.12), tireMat)
-      saddle.position.set(-0.14, 0.84, 0)
-      bike.add(saddle)
-      const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.34, 6), steel)
-      bar.rotation.x = Math.PI / 2
-      bar.position.set(0.34, 0.86, 0)
-      bike.add(bar)
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.012, 6, 14), steel)
-      ring.rotation.y = Math.PI / 2
-      ring.position.set(-0.02, 0.32, 0)
-      bike.add(ring)
-      const basket = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.11, 0.09, 0.14, 10, 1, true),
-        new THREE.MeshStandardMaterial({ color: 0xb08a5a, roughness: 0.9, side: THREE.DoubleSide })
-      )
-      basket.position.set(0.42, 0.68, 0)
-      bike.add(basket)
-      bike.position.set(SIDE - 0.72, 0, -6.2)
-      bike.rotation.y = 0.12
-      bike.traverse((o) => { if (o.isMesh) o.castShadow = true })
-      scene.add(bike)
-    }
-
-    // brass knocker on the wooden double door
-    const knocker = new THREE.Mesh(
-      new THREE.TorusGeometry(0.07, 0.014, 8, 16),
-      new THREE.MeshStandardMaterial({ color: 0xc8b050, metalness: 0.8, roughness: 0.35 })
+    // taverna sign on the terrace taverna wall
+    const signTex = toTex(makeSignCanvas())
+    texAssets.push(signTex)
+    const sign = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.85, 0.85),
+      new THREE.MeshStandardMaterial({ map: signTex, side: THREE.DoubleSide, roughness: 0.7 })
     )
-    knocker.rotation.y = Math.PI / 2
-    knocker.position.set(SIDE - 0.16, 1.75, 2.72)
-    knocker.castShadow = true
-    scene.add(knocker)
+    sign.position.set(12.3, 2.55, 2.42)
+    sign.rotation.y = Math.PI
+    sign.castShadow = true
+    scene.add(sign)
+    const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.5), M.woodDark)
+    bracket.position.set(12.3, 3.06, 2.2)
+    scene.add(bracket)
 
-    // terracotta pots on the window sills
-    addPottedTree(-SIDE + 0.24, 4.65, -2.5, 0.32)
-    addPottedTree(-SIDE + 0.24, 6.25, -7.5, 0.3)
-    addPottedTree(SIDE - 0.24, 4.45, -8.5, 0.3)
-
-    // drainpipe hugging the left wall
-    {
-      const pipeMat = new THREE.MeshStandardMaterial({ color: 0x6a7076, roughness: 0.5, metalness: 0.5 })
-      const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 8.2, 10), pipeMat)
-      pipe.position.set(-SIDE + 0.09, 4.1, -0.7)
-      pipe.castShadow = true
-      scene.add(pipe)
-      for (const py of [0.6, 2.8, 5.0, 7.2]) {
-        const collar = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.02, 6, 12), pipeMat)
-        collar.rotation.x = Math.PI / 2
-        collar.position.set(-SIDE + 0.09, py, -0.7)
-        scene.add(collar)
-      }
-      const elbow = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.3), pipeMat)
-      elbow.position.set(-SIDE + 0.09, 0.12, -0.55)
-      scene.add(elbow)
+    // topiary pots along the plaza's north edge
+    for (const [x, z, s] of [[-5.6, -6.9, 1.0], [-2.4, -7.0, 0.85], [1.6, -6.9, 1.1]]) {
+      const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.3 * s, 0.24 * s, 0.42 * s, 10), M.terra)
+      pot.position.set(x, 0.21 * s, z)
+      pot.castShadow = true
+      scene.add(pot)
+      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.04, 0.5 * s, 6), new THREE.MeshStandardMaterial({ color: 0x6b5744, roughness: 0.95 }))
+      stem.position.set(x, 0.62 * s, z)
+      scene.add(stem)
+      const ball = new THREE.Mesh(new THREE.SphereGeometry(0.3 * s, 10, 8), new THREE.MeshStandardMaterial({ color: 0x4e7a3d, roughness: 0.9 }))
+      ball.position.set(x, 1.0 * s, z)
+      ball.castShadow = true
+      scene.add(ball)
     }
 
-    // taverna sign board over the blue gate
-    {
-      const signTex = toTex(makeSignCanvas())
-      texAssets.push(signTex)
-      const board = new THREE.Mesh(
-        new THREE.BoxGeometry(0.06, 0.55, 1.1),
-        new THREE.MeshStandardMaterial({ color: 0x5a4632, roughness: 0.85 })
-      )
-      board.position.set(-SIDE + 0.1, 3.75, 3.0)
-      board.castShadow = true
-      scene.add(board)
-      const face = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.0, 0.48),
-        new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.8 })
-      )
-      face.rotation.y = Math.PI / 2
-      face.position.set(-SIDE + 0.14, 3.75, 3.0)
-      scene.add(face)
-      for (const rz of [-0.42, 0.42]) {
-        const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.3, 6), ironMat)
-        rod.rotation.z = Math.PI / 2
-        rod.position.set(-SIDE + 0.16, 4.06, 3.0 + rz)
-        scene.add(rod)
-        const drop = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.16, 6), ironMat)
-        drop.position.set(-SIDE + 0.28, 3.97, 3.0 + rz)
-        scene.add(drop)
-      }
-    }
-
-    // coiled mooring rope + bucket by the bench
-    {
-      const ropeMat = new THREE.MeshStandardMaterial({ color: 0xb09868, roughness: 0.95 })
-      const coil = new THREE.Group()
-      for (let i = 0; i < 4; i++) {
-        const t = new THREE.Mesh(new THREE.TorusGeometry(0.17 - i * 0.015, 0.028, 6, 16), ropeMat)
-        t.rotation.x = Math.PI / 2
-        t.position.y = 0.03 + i * 0.052
-        t.scale.setScalar(1 - i * 0.06)
-        coil.add(t)
-      }
-      coil.position.set(SIDE - 0.75, 0, -1.3)
-      coil.traverse((o) => { o.castShadow = true })
-      scene.add(coil)
-      const bucket = new THREE.Mesh(new THREE.LatheGeometry([
-        new THREE.Vector2(0.06, 0), new THREE.Vector2(0.11, 0.01), new THREE.Vector2(0.13, 0.18), new THREE.Vector2(0.14, 0.2)
-      ], 12), new THREE.MeshStandardMaterial({ color: 0x7a8a94, roughness: 0.5, metalness: 0.4, side: THREE.DoubleSide }))
-      bucket.position.set(SIDE - 1.05, 0, -1.35)
-      bucket.castShadow = true
-      scene.add(bucket)
-    }
-
+    // amphora at the left alley entrance
+    const amphora = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.1, 0), new THREE.Vector2(0.24, 0.1), new THREE.Vector2(0.3, 0.32),
+      new THREE.Vector2(0.22, 0.55), new THREE.Vector2(0.14, 0.62), new THREE.Vector2(0.16, 0.68)
+    ], 14), M.terra)
+    amphora.position.set(-3.2, 0, 5.3)
+    amphora.castShadow = true
+    scene.add(amphora)
   }
 
-  // ---------- courtyard beyond the gap ----------
-
-  function createCourt() {
-    // sunlit terrace floor
-    const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(12, 7),
-      new THREE.MeshStandardMaterial({ color: 0xe6e0d2, roughness: 0.95 })
-    )
-    floor.rotation.x = -Math.PI / 2
-    floor.position.set(0, 0.02, -16.5)
-    floor.receiveShadow = true
-    scene.add(floor)
-
-    // low buildings framing the sea view (left white w/ dome, right pink) — the cliff is open beyond
-    const plasterTex = toTex(makePlasterCanvas(512))
-    texAssets.push(plasterTex)
-    const wallMat = new THREE.MeshStandardMaterial({ map: plasterTex, color: 0xffffff, roughness: 0.92 })
-    const pinkMat = new THREE.MeshStandardMaterial({ map: plasterTex, color: 0xe7c4b1, roughness: 0.9 })
-    const leftB = new THREE.Mesh(new THREE.BoxGeometry(2.4, 3.6, 3.6, 4, 4, 2), wallMat)
-    leftB.position.set(-4.2, 1.8, -17.2)
-    leftB.castShadow = true
-    leftB.receiveShadow = true
-    scene.add(leftB)
-    const rightB = new THREE.Mesh(new THREE.BoxGeometry(2.4, 3.0, 3.4, 4, 4, 2), pinkMat)
-    rightB.position.set(4.2, 1.5, -17.3)
-    rightB.castShadow = true
-    rightB.receiveShadow = true
-    scene.add(rightB)
-
-    // red dome crowning the left framing building
-    const dome = new THREE.Mesh(
-      new THREE.SphereGeometry(0.95, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2),
-      new THREE.MeshStandardMaterial({ color: 0xb0503a, roughness: 0.55, metalness: 0.1 })
-    )
-    dome.scale.y = 0.85
-    dome.position.set(-4.2, 3.6, -17.2)
-    dome.castShadow = true
-    scene.add(dome)
-    const domeBase = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.95, 1.0, 0.35, 24),
-      new THREE.MeshStandardMaterial({ color: 0xf0ece2, roughness: 0.9 })
-    )
-    domeBase.position.set(-4.2, 3.55, -17.2)
-    domeBase.castShadow = true
-    scene.add(domeBase)
-
-    // white chairs on the terrace
-    const chairMat = new THREE.MeshStandardMaterial({ color: 0xf5f2ea, roughness: 0.8 })
-    const addChair = (x, z, ry) => {
-      const ch = new THREE.Group()
-      const seat = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.05, 0.45), chairMat)
-      seat.position.y = 0.45
-      ch.add(seat)
-      const backP = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.5, 0.05), chairMat)
-      backP.position.set(0, 0.7, -0.2)
-      ch.add(backP)
-      for (const [lx, lz] of [[-0.2, -0.2], [0.2, -0.2], [-0.2, 0.2], [0.2, 0.2]]) {
-        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.45, 0.04), chairMat)
-        leg.position.set(lx, 0.225, lz)
-        ch.add(leg)
-      }
-      ch.position.set(x, 0, z)
-      ch.rotation.y = ry
-      ch.traverse((o) => { o.castShadow = true })
-      scene.add(ch)
-    }
-    // chairs turned toward the sea
-    addChair(0.7, -17.6, Math.PI - 0.4)
-    addChair(-0.6, -18.4, Math.PI + 0.3)
-    addChair(0.3, -19.0, Math.PI)
-
-    // marble bistro table with coffee cups between the chairs
-    {
-      const marble = new THREE.MeshStandardMaterial({ color: 0xf2efe8, roughness: 0.5 })
-      const ironBlack = new THREE.MeshStandardMaterial({ color: 0x4a4c50, roughness: 0.5, metalness: 0.5 })
-      const top = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.045, 20), marble)
-      top.position.set(0.15, 0.72, -18.0)
-      top.castShadow = true
-      scene.add(top)
-      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.05, 0.7, 8), ironBlack)
-      leg.position.set(0.15, 0.36, -18.0)
-      scene.add(leg)
-      const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.03, 14), ironBlack)
-      foot.position.set(0.15, 0.015, -18.0)
-      scene.add(foot)
-      const cupMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 })
-      const cupGeo = new THREE.LatheGeometry([
-        new THREE.Vector2(0.012, 0), new THREE.Vector2(0.03, 0.002), new THREE.Vector2(0.034, 0.045),
-        new THREE.Vector2(0.03, 0.048), new THREE.Vector2(0.026, 0.006), new THREE.Vector2(0.012, 0.004)
-      ], 12)
-      const coffeeMat = new THREE.MeshStandardMaterial({ color: 0x3a2416, roughness: 0.2 })
-      for (const [cx, cz, ry] of [[0.05, -17.9, 0.4], [0.24, -18.1, -0.8]]) {
-        const cup = new THREE.Mesh(cupGeo, cupMat)
-        cup.position.set(cx, 0.745, cz)
-        cup.rotation.y = ry
-        cup.castShadow = true
-        scene.add(cup)
-        const coffee = new THREE.Mesh(new THREE.CircleGeometry(0.026, 12), coffeeMat)
-        coffee.rotation.x = -Math.PI / 2
-        coffee.position.set(cx, 0.793, cz)
-        scene.add(coffee)
-      }
-    }
-
-    // potted plant in the courtyard corner
-    const terraTex = toTex(makeTerracottaCanvas())
-    texAssets.push(terraTex)
-    const potProfile = [
-      new THREE.Vector2(0.05, 0), new THREE.Vector2(0.16, 0.02), new THREE.Vector2(0.19, 0.1),
-      new THREE.Vector2(0.17, 0.24), new THREE.Vector2(0.2, 0.28), new THREE.Vector2(0.19, 0.3)
-    ]
-    const pot = new THREE.Mesh(new THREE.LatheGeometry(potProfile, 14), new THREE.MeshStandardMaterial({ map: terraTex, roughness: 0.85 }))
-    pot.position.set(-0.95, 0, -19.1)
-    pot.scale.setScalar(1.3)
-    pot.castShadow = true
-    scene.add(pot)
-    const bushTex = toTex(makeLeafCanvas())
-    texAssets.push(bushTex)
-    const bush = new THREE.InstancedMesh(
-      new THREE.PlaneGeometry(0.5, 0.5),
-      new THREE.MeshStandardMaterial({ map: bushTex, alphaTest: 0.4, side: THREE.DoubleSide, color: 0x4a8a50, roughness: 0.85 }),
-      40
-    )
-    const d = new THREE.Object3D()
-    for (let i = 0; i < 40; i++) {
-      const v = new THREE.Vector3().randomDirection().multiplyScalar(0.35)
-      d.position.set(-0.95 + v.x, 0.8 + v.y, -19.1 + v.z)
-      d.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI)
-      d.updateMatrix()
-      bush.setMatrixAt(i, d.matrix)
-    }
-    bush.count = 40
-    bush.instanceMatrix.needsUpdate = true
-    bush.castShadow = true
-    scene.add(bush)
-
-    // terracotta pots flanking the terrace (ref2a): pink bougainvillea + green plants
-    const potGeo2 = new THREE.LatheGeometry(potProfile, 14)
-    const terraMat2 = new THREE.MeshStandardMaterial({ map: terraTex, roughness: 0.85 })
-    const bractTex = toTex(makeBractCanvas())
-    texAssets.push(bractTex)
-    const addTerracePot = (x, z, s, pink) => {
-      const p = new THREE.Mesh(potGeo2, terraMat2)
-      p.position.set(x, 0, z)
-      p.scale.setScalar(s)
-      p.castShadow = true
-      scene.add(p)
-      const n = pink ? 64 : 46
-      const fol = new THREE.InstancedMesh(
-        new THREE.PlaneGeometry(pink ? 0.34 : 0.42, pink ? 0.34 : 0.42),
-        new THREE.MeshStandardMaterial({
-          map: pink ? bractTex : bushTex, alphaTest: 0.4, side: THREE.DoubleSide,
-          color: pink ? 0xe0407a : 0x4a8a50, roughness: 0.8
-        }),
-        n
-      )
-      const dd = new THREE.Object3D()
-      for (let i = 0; i < n; i++) {
-        const v = new THREE.Vector3().randomDirection().multiplyScalar(pink ? 0.5 : 0.4)
-        dd.position.set(x + v.x, s * 0.5 + 0.35 + v.y, z + v.z)
-        dd.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI)
-        dd.updateMatrix()
-        fol.setMatrixAt(i, dd.matrix)
-      }
-      fol.count = n
-      fol.instanceMatrix.needsUpdate = true
-      fol.castShadow = true
-      scene.add(fol)
-    }
-    addTerracePot(-2.1, -15.9, 1.5, true)
-    addTerracePot(2.2, -16.1, 1.4, true)
-    addTerracePot(1.7, -18.7, 1.15, false)
-    addTerracePot(-1.7, -17.3, 1.15, false)
-  }
-
-  // ---------- fauna: cat + seagulls ----------
+  // ---------- fauna: gulls circling overhead (lofted body, canvas-textured wings) ----------
 
   function createFauna() {
-    // ---- cats: loafing mother tabby + kitten on the warm stone bench ----
-    const coatTex = toTex(makeCoatCanvas('#d8a86c', '#96703f'))
-    const kittenTex = toTex(makeCoatCanvas('#cfc0ac', '#948471'))
-    texAssets.push(coatTex, kittenTex)
-    const catDark = new THREE.MeshStandardMaterial({ color: 0x8a6a44, roughness: 0.92 })
-    const kittenDark = new THREE.MeshStandardMaterial({ color: 0x776a5c, roughness: 0.92 })
-    const catPink = new THREE.MeshStandardMaterial({ color: 0xd89a94, roughness: 0.85 })
-    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x241a12, roughness: 0.4 })
-
-    const buildCat = (coatMat, tailMat, scale) => {
-      const cg = new THREE.Group()
-      // loaf body+neck+head: one lofted chain of elliptical sections, built facing +X
-      const body = new THREE.Mesh(makeLoft([
-        { x: -0.30, cy: 0.10, ry: 0.055, rz: 0.10 },
-        { x: -0.22, cy: 0.115, ry: 0.095, rz: 0.155 },
-        { x: -0.05, cy: 0.115, ry: 0.10, rz: 0.17 },
-        { x: 0.10, cy: 0.125, ry: 0.11, rz: 0.165 },
-        { x: 0.185, cy: 0.135, ry: 0.095, rz: 0.125 },
-        { x: 0.235, cy: 0.17, ry: 0.085, rz: 0.10 },
-        { x: 0.285, cy: 0.205, ry: 0.08, rz: 0.09 },
-        { x: 0.345, cy: 0.19, ry: 0.048, rz: 0.058 }
-      ], 18), coatMat)
-      body.castShadow = true
-      cg.add(body)
-      // tucked front paws (small lofts under the chest)
-      for (const pz of [0.085, -0.085]) {
-        const paw = new THREE.Mesh(makeLoft([
-          { x: 0.16, cy: 0.045, ry: 0.03, rz: 0.038 },
-          { x: 0.22, cy: 0.038, ry: 0.027, rz: 0.034 },
-          { x: 0.30, cy: 0.04, ry: 0.023, rz: 0.028 }
-        ], 10), tailMat)
-        paw.position.set(0, 0, pz)
-        paw.castShadow = true
-        cg.add(paw)
-      }
-      // accent details only: ears, closed eyes, nose
-      const earGeo = new THREE.ConeGeometry(0.035, 0.06, 5)
-      const ear1 = new THREE.Mesh(earGeo, tailMat)
-      ear1.position.set(0.265, 0.285, -0.048)
-      ear1.rotation.set(0.18, 0, -0.14)
-      cg.add(ear1)
-      const ear2 = new THREE.Mesh(earGeo, tailMat)
-      ear2.position.set(0.265, 0.29, 0.055)
-      ear2.rotation.set(-0.18, 0, -0.1)
-      cg.add(ear2)
-      for (const ez of [-0.058, 0.058]) {
-        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.013, 8, 6), eyeMat)
-        eye.scale.set(0.7, 0.45, 1.7)
-        eye.position.set(0.312, 0.215, ez)
-        cg.add(eye)
-      }
-      const nose = new THREE.Mesh(new THREE.SphereGeometry(0.012, 8, 6), catPink)
-      nose.position.set(0.345, 0.185, 0)
-      cg.add(nose)
-      // wrapped tail: lofted taper along the arc around the front, pivoted at the rump
-      const tail = new THREE.Mesh(makeLoft([
-        { x: 0.00, cz: 0.00, cy: 0.06, ry: 0.032, rz: 0.032 },
-        { x: 0.10, cz: 0.095, cy: 0.055, ry: 0.03, rz: 0.03 },
-        { x: 0.28, cz: 0.14, cy: 0.05, ry: 0.027, rz: 0.027 },
-        { x: 0.42, cz: 0.105, cy: 0.048, ry: 0.023, rz: 0.023 },
-        { x: 0.53, cz: 0.02, cy: 0.05, ry: 0.017, rz: 0.017 },
-        { x: 0.575, cz: -0.07, cy: 0.06, ry: 0.01, rz: 0.01 }
-      ], 10), tailMat)
-      tail.castShadow = true
-      const tailPivot = new THREE.Group()
-      tailPivot.position.set(-0.26, 0, 0.13)
-      tailPivot.add(tail)
-      cg.add(tailPivot)
-      cg.scale.setScalar(scale)
-      cg.traverse((o) => { if (o.isMesh) o.castShadow = true })
-      return { group: cg, body, tailPivot, ears: [ear1, ear2] }
-    }
-
-    const mother = buildCat(
-      new THREE.MeshStandardMaterial({ map: coatTex, roughness: 0.94, side: THREE.DoubleSide }),
-      catDark, 1
-    )
-    mother.group.position.set(SIDE - 0.55, 0.455, 1.6)
-    scene.add(mother.group)
-    const kitten = buildCat(
-      new THREE.MeshStandardMaterial({ map: kittenTex, roughness: 0.95, side: THREE.DoubleSide }),
-      kittenDark, 0.52
-    )
-    kitten.group.position.set(SIDE - 0.55, 0.48, 2.3)
-    kitten.group.rotation.y = Math.PI / 2
-    scene.add(kitten.group)
-    cat = {
-      group: mother.group, body: mother.body, tailPivot: mother.tailPivot, ears: mother.ears,
-      kBody: kitten.body, kTail: kitten.tailPivot
-    }
-
-    // stone food saucer by the bench
-    const saucer = new THREE.Mesh(new THREE.LatheGeometry([
-      new THREE.Vector2(0.02, 0.02), new THREE.Vector2(0.09, 0.015), new THREE.Vector2(0.11, 0.022),
-      new THREE.Vector2(0.105, 0.005), new THREE.Vector2(0.085, 0.0), new THREE.Vector2(0.02, 0.002)
-    ], 14), new THREE.MeshStandardMaterial({ color: 0x8fa8b8, roughness: 0.4, metalness: 0.15 }))
-    saucer.position.set(SIDE - 1.05, 0.0, 1.9)
-    saucer.castShadow = true
-    scene.add(saucer)
-
-    // ---- seagulls: lofted body+neck+head, extruded feathered wings, legs ----
-    const gullMat = new THREE.MeshStandardMaterial({ color: 0xf4f4f0, roughness: 0.8, side: THREE.DoubleSide })
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf2f1ea, roughness: 0.8 })
+    const beakMat = new THREE.MeshStandardMaterial({ color: 0xe8a13c, roughness: 0.6 })
     const wingTex = toTex(makeWingCanvas())
     texAssets.push(wingTex)
-    const wingMat = new THREE.MeshStandardMaterial({ map: wingTex, roughness: 0.8, side: THREE.DoubleSide })
-    const beakMat = new THREE.MeshStandardMaterial({ color: 0xd8a030, roughness: 0.6 })
-    const legMat = new THREE.MeshStandardMaterial({ color: 0xc9c2b2, roughness: 0.7 })
+    const wingMat = new THREE.MeshStandardMaterial({ map: wingTex, side: THREE.DoubleSide, roughness: 0.8 })
+    const tailMat = new THREE.MeshStandardMaterial({ color: 0x9aa0a4, roughness: 0.8 })
 
-    const wingShape = new THREE.Shape()
-    wingShape.moveTo(0, 0.02)
-    wingShape.quadraticCurveTo(0.14, 0.055, 0.27, 0.018)
-    wingShape.lineTo(0.28, -0.006)
-    wingShape.quadraticCurveTo(0.14, -0.02, 0.01, -0.018)
-    wingShape.closePath()
-    const wingGeo = new THREE.ExtrudeGeometry(wingShape, { depth: 0.012, bevelEnabled: false })
-    wingGeo.rotateY(-Math.PI / 2)
-
-    const makeBird = (perched, x, y, z) => {
-      const b = new THREE.Group()
-      const body = new THREE.Mesh(makeLoft([
-        { x: -0.17, cy: 0.005, ry: 0.03, rz: 0.045 },
-        { x: -0.10, cy: 0.0, ry: 0.045, rz: 0.062 },
-        { x: 0.0, cy: 0.0, ry: 0.055, rz: 0.068 },
-        { x: 0.075, cy: 0.03, ry: 0.042, rz: 0.046 },
-        { x: 0.125, cy: 0.055, ry: 0.04, rz: 0.042 },
-        { x: 0.17, cy: 0.05, ry: 0.016, rz: 0.019 }
-      ], 14), gullMat)
-      body.castShadow = true
-      b.add(body)
-      // tail fan
-      const tailShape = new THREE.Shape()
-      tailShape.moveTo(0, 0)
-      tailShape.lineTo(-0.09, 0.05)
-      tailShape.lineTo(-0.09, -0.05)
-      tailShape.closePath()
-      const tail = new THREE.Mesh(new THREE.ShapeGeometry(tailShape), gullMat)
-      tail.rotation.x = -Math.PI / 2
-      tail.position.set(-0.16, 0.012, 0)
-      b.add(tail)
-      // beak + eyes (accents)
-      const beak = new THREE.Mesh(new THREE.ConeGeometry(0.013, 0.06, 6), beakMat)
-      beak.rotation.z = -Math.PI / 2
-      beak.position.set(0.205, 0.048, 0)
-      b.add(beak)
-      for (const ez of [0.03, -0.03]) {
-        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.007, 8, 6), eyeMat)
-        eye.position.set(0.148, 0.066, ez)
-        b.add(eye)
-      }
-      // extruded wings at shoulder pivots
-      const wingR = new THREE.Group()
-      wingR.add(new THREE.Mesh(wingGeo, wingMat))
-      wingR.position.set(-0.01, 0.045, 0.04)
-      b.add(wingR)
-      const wingL = new THREE.Group()
-      const wL = new THREE.Mesh(wingGeo, wingMat)
-      wL.scale.z = -1
-      wingL.add(wL)
-      wingL.position.set(-0.01, 0.045, -0.04)
-      b.add(wingL)
-      // legs + webbed feet (built facing +X, legs array per gait convention)
-      const legs = []
-      for (const lz of [0.026, -0.026]) {
-        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.07, 5), legMat)
-        leg.position.set(-0.01, -0.072, lz)
-        b.add(leg)
-        const foot = new THREE.Mesh(new THREE.PlaneGeometry(0.045, 0.03), legMat)
-        foot.material = new THREE.MeshStandardMaterial({ color: 0xd8b878, roughness: 0.7, side: THREE.DoubleSide })
-        foot.rotation.x = -Math.PI / 2
-        foot.position.set(0.012, -0.105, lz)
-        b.add(foot)
-        legs.push(leg)
-      }
-      b.traverse((o) => { if (o.isMesh) o.castShadow = true })
-      if (perched) {
-        b.scale.setScalar(1.4)
-        b.position.set(x, y, z)
-        b.rotation.y = Math.random() * Math.PI * 2
-        scene.add(b)
-        return { group: b, mode: 'perched', wingL, wingR, legs, phase: Math.random() * 6 }
-      }
-      scene.add(b)
-      return {
-        group: b, mode: 'circle', wingL, wingR, legs,
-        radius: 14 + Math.random() * 10, height: 16 + Math.random() * 8,
-        speed: 0.25 + Math.random() * 0.15, phase: Math.random() * Math.PI * 2
-      }
-    }
-    birds = [
-      makeBird(true, 2.4, 9.55, -3.7),       // bell tower coping
-      makeBird(true, -0.4, 1.1, -19.85),     // cliff balustrade rail
-      makeBird(false),
-      makeBird(false),
-      makeBird(false)
+    const CFG = [
+      { cx: 0, cy: 13, cz: -8, r: 11, speed: 0.32, phase: 0 },
+      { cx: 26, cy: 10, cz: -38, r: 16, speed: 0.24, phase: 2.2 },
+      { cx: -4, cy: 9, cz: 16, r: 8, speed: 0.4, phase: 4.1 }
     ]
-  }
-
-  function updateBird(b, elapsed, delta) {
-    if (b.mode === 'circle') {
-      const a = elapsed * b.speed + b.phase
-      const next = a + b.speed * delta
-      b.group.position.set(Math.cos(a) * b.radius, b.height + Math.sin(elapsed * 0.8 + b.phase) * 1.2, Math.sin(a) * b.radius)
-      b.group.rotation.y = -(next + Math.PI / 2)
-      b.group.rotation.z = 0.22 * Math.sin(a * 0.5 + b.phase)
-      const raw = Math.sin(elapsed * 8 + b.phase)
-      const flap = raw * 0.7 * (raw > 0.55 ? 0.22 : 1)
-      b.wingL.rotation.x = flap
-      b.wingR.rotation.x = -flap
-    } else {
-      const flutter = Math.sin(elapsed * 0.4 + b.phase) > 0.88 ? 0.5 : 0.04
-      const flap = Math.sin(elapsed * 2.2 + b.phase) * flutter
-      b.wingL.rotation.x = flap
-      b.wingR.rotation.x = -flap
-      b.group.rotation.y += Math.sin(elapsed * 0.13 + b.phase) * 0.0012
+    gulls = []
+    for (const cfg of CFG) {
+      const g = new THREE.Group()
+      const body = new THREE.Mesh(makeLoft([
+        { x: -0.32, cy: 0, cz: 0, ry: 0.028, rz: 0.05 },
+        { x: -0.14, cy: 0, cz: 0, ry: 0.075, rz: 0.1 },
+        { x: 0.1, cy: 0.005, cz: 0, ry: 0.07, rz: 0.095 },
+        { x: 0.27, cy: 0.01, cz: 0, ry: 0.05, rz: 0.065 },
+        { x: 0.4, cy: 0.015, cz: 0, ry: 0.03, rz: 0.04 },
+        { x: 0.48, cy: 0.015, cz: 0, ry: 0.014, rz: 0.018 }
+      ], 10), bodyMat)
+      body.castShadow = true
+      g.add(body)
+      const beak = new THREE.Mesh(new THREE.ConeGeometry(0.02, 0.09, 6), beakMat)
+      beak.rotation.z = -Math.PI / 2
+      beak.position.set(0.54, 0.015, 0)
+      g.add(beak)
+      const tail = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.015, 0.1), tailMat)
+      tail.position.set(-0.36, 0, 0)
+      g.add(tail)
+      // wings pivot at the shoulders so they flap around the body axis
+      const pivots = []
+      for (const side of [1, -1]) {
+        const pivot = new THREE.Group()
+        pivot.position.set(0.02, 0.02, side * 0.09)
+        const wing = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.26), wingMat)
+        wing.rotation.x = -Math.PI / 2
+        wing.rotation.y = side * 0.06
+        wing.position.z = side * 0.14
+        wing.castShadow = true
+        pivot.add(wing)
+        g.add(pivot)
+        pivots.push(pivot)
+      }
+      scene.add(g)
+      gulls.push({ g, pivots, cfg })
     }
   }
 
-  function updateCat(c, elapsed) {
-    const br = 1 + Math.sin(elapsed * 1.4) * 0.022
-    c.body.scale.set(1, br, br)
-    c.group.rotation.y = Math.sin(elapsed * 0.1) * 0.05
-    c.tailPivot.rotation.z = -0.1 + Math.sin(elapsed * 1.1) * 0.1
-    const twitch = Math.sin(elapsed * 0.37) > 0.94 ? 0.3 : 0.05
-    c.ears[0].rotation.z = -0.14 + Math.sin(elapsed * 2.4) * twitch
-    c.ears[1].rotation.z = -0.1 - Math.sin(elapsed * 2.1 + 1) * twitch
-    if (c.kBody) {
-      const kbr = 1 + Math.sin(elapsed * 1.9 + 2) * 0.03
-      c.kBody.scale.set(1, kbr, kbr)
-      c.kTail.rotation.z = Math.sin(elapsed * 1.6 + 2) * 0.16
-    }
+  function updateGull(b, elapsed) {
+    const { g, pivots, cfg } = b
+    const a = elapsed * cfg.speed + cfg.phase
+    g.position.set(cfg.cx + Math.cos(a) * cfg.r, cfg.cy + Math.sin(elapsed * 0.7 + cfg.phase) * 0.9, cfg.cz + Math.sin(a) * cfg.r)
+    // model faces +x; heading is the circle tangent (-sin a, cos a)
+    g.rotation.y = Math.atan2(-Math.cos(a), -Math.sin(a))
+    g.rotation.z = -0.32
+    // flap intermittently, glide between bursts
+    const flapping = Math.sin(elapsed * 0.23 + cfg.phase * 1.7) > -0.15
+    const flap = flapping ? Math.sin(elapsed * 6.5 + cfg.phase * 3) * 0.55 : 0.12
+    pivots[0].rotation.x = flap
+    pivots[1].rotation.x = -flap
   }
 
   function dispose() {
@@ -2780,8 +1731,6 @@ export function useCycladesScene(containerRef) {
     cancelAnimationFrame(frame)
     dispose.onCleanup?.()
     if (!scene) return
-    stopCameraMove?.()
-    orbit?.dispose()
     scene.traverse((obj) => {
       if (obj.geometry) obj.geometry.dispose()
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
@@ -2789,7 +1738,7 @@ export function useCycladesScene(containerRef) {
     })
     for (const t of texAssets) t.dispose()
     renderer?.dispose()
-    renderer = scene = camera = orbit = null
+    renderer = scene = camera = null
   }
 
   return { init, dispose }

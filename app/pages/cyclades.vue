@@ -1,11 +1,10 @@
 <template>
   <div ref="containerRef" class="scene-container">
     <div class="overlay">
-      <h1 class="title">Cycladic Alley</h1>
+      <h1 class="title">Cyclades Walk</h1>
       <p class="subtitle">
-        <span class="icon">🖱</span> Drag to rotate &nbsp;·&nbsp;
-        <span class="icon">🔍</span> Scroll to zoom &nbsp;·&nbsp;
-        <span class="icon">⌨️</span> WASD move · ←→ rotate · ↑↓ lift
+        <span class="icon">🖱</span> Drag to look &nbsp;·&nbsp;
+        <span class="icon">⌨️</span> WASD walk · Shift run · ←→↑↓ look
       </p>
     </div>
   </div>
