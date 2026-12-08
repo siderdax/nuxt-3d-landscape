@@ -11,14 +11,36 @@ const RADIUS = 0.32       // player collision radius
 const WALK_SPEED = 3.4
 const RUN_SPEED = 6.4
 
-// walkable union of rects [x1, x2, z1, z2] — movement is clamped to this set
+// walkable union of rects [x1, x2, z1, z2] — movement is clamped to this set.
+// rects must OVERLAP their neighbours by > 2*RADIUS or the radius shrink in
+// walkable() creates an uncrossable seam between them.
 const WALK_RECTS = [
   [-SIDE, SIDE, -19.5, 34],      // main street
   [-6.5, SIDE, -7.5, 1.5],       // bell tower plaza (bulges west)
-  [SIDE, 7.4, -3.2, -0.8],       // right alley
-  [7.4, 13.2, -8, 2.5],          // sea terrace (cliff top, east)
-  [-7.0, -SIDE, 4.8, 7.8]        // left alley dead end (blue door)
+  [1.9, 8.2, -3.2, -0.8],        // right alley (overlaps street + terrace)
+  [6.6, 13.2, -8, 2.5],          // sea terrace (cliff top, east)
+  [-7.0, -1.9, 4.8, 7.8],        // left alley dead end (blue door)
+  [-11.2, -1.9, -12.5, -8.5],    // shore alley upper leg (overlaps street)
+  [-11.2, -7.4, -20, -11.6],     // shore alley north leg (overlaps upper leg)
+  [-11.2, -7.4, -31.2, -19.2],   // cliff stairs trench (descends north, ramp height)
+  [-26.5, -11.2, -39, -21],      // cove beach west
+  [-12.1, -6.1, -39, -30.0],     // cove beach center (trench mouth)
+  [-6.9, 2.5, -39, -21]          // cove beach east
 ]
+
+// cliff stair descent: north-facing ramp from the cliff top (y=0) to the beach
+const STAIR = { x1: -11.2, x2: -7.4, zTop: -20, zBot: -30.4, yTop: 0, yBot: -7.2 }
+const BEACH_Y = -7.2
+
+// ground height at (x, z): cliff top y=0, stairs lerp down along z, beach sits low
+function groundY(x, z) {
+  if (z >= STAIR.zBot && z <= STAIR.zTop && x >= STAIR.x1 - 0.4 && x <= STAIR.x2 + 0.4) {
+    const t = (STAIR.zTop - z) / (STAIR.zTop - STAIR.zBot)
+    return STAIR.yTop + (STAIR.yBot - STAIR.yTop) * Math.min(1, Math.max(0, t))
+  }
+  if (z < STAIR.zTop - 0.4 && x < 2.5) return BEACH_Y
+  return 0
+}
 
 // ---------- canvas texture helpers ----------
 
@@ -497,6 +519,33 @@ function makeSeaCanvas(S = 512) {
   return c
 }
 
+// beach sand: warm fBm speckle (tileable; wet waterline band is a separate mesh)
+function makeSandCanvas(S = 512) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const fbm = makeFbm(2024, 4)
+  const img = ctx.createImageData(S, S)
+  const d = img.data
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const v = fbm(x * 0.02, y * 0.02) * 0.5 + fbm(x * 0.09 + 11, y * 0.09 + 11) * 0.5
+      const k = v * 0.5 + 0.5
+      const i = (y * S + x) * 4
+      d[i] = 196 + k * 44
+      d[i + 1] = 178 + k * 40
+      d[i + 2] = 142 + k * 34
+      d[i + 3] = 255
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  for (let i = 0; i < 2400; i++) {
+    ctx.fillStyle = Math.random() < 0.5 ? 'rgba(120,96,64,0.14)' : 'rgba(255,248,230,0.14)'
+    ctx.fillRect(Math.random() * S, Math.random() * S, 1.5, 1.5)
+  }
+  return c
+}
+
 // flagstone paving: cut slabs in courses with darker grout (subtle, reads as stone at distance)
 function makeFlagstoneCanvas(S = 512) {
   const c = document.createElement('canvas')
@@ -613,7 +662,7 @@ export function useCycladesScene(containerRef) {
       if (m) {
         const p = m.split(',').map(Number)
         if (p.length === 3 && p.every((n) => Number.isFinite(n))) {
-          ctrl.pos.set(p[0], 0, p[1])
+          ctrl.pos.set(p[0], groundY(p[0], p[1]), p[1])
           ctrl.yaw = p[2] * Math.PI / 180
         }
       }
@@ -706,12 +755,22 @@ export function useCycladesScene(containerRef) {
     M.dome = new THREE.MeshStandardMaterial({ color: 0x3f6fb5, roughness: 0.5 })
     M.terra = new THREE.MeshStandardMaterial({ map: toTex(makeTerracottaCanvas()), roughness: 0.85 })
     M.leaf = new THREE.MeshStandardMaterial({ map: toTex(makeLeafCanvas()), alphaTest: 0.3, side: THREE.DoubleSide, roughness: 0.8 })
+    const sandTex = toTex(makeSandCanvas())
+    sandTex.wrapS = sandTex.wrapT = THREE.MirroredRepeatWrapping
+    sandTex.repeat.set(6, 4)
+    texAssets.push(sandTex)
+    M.sand = new THREE.MeshStandardMaterial({ map: sandTex, roughness: 0.96 })
+    M.wetSand = new THREE.MeshStandardMaterial({ color: 0x9b8a6a, roughness: 0.55, transparent: true, opacity: 0.5 })
+    M.rock = new THREE.MeshStandardMaterial({ color: 0x8d8578, roughness: 0.95 })
+    M.driftwood = new THREE.MeshStandardMaterial({ color: 0x8a7a66, roughness: 0.9 })
     texAssets.push(M.wood.map, M.woodDark.map, M.shutter.map, M.terra.map, M.leaf.map)
 
     // ---- build ----
     createGround()
     createSea()
+    createBeach()
     createTown()
+    createShorePath()
     createBellTower()
     createArchway()
     createWindows()
@@ -864,7 +923,11 @@ export function useCycladesScene(containerRef) {
     ctrl.bobAmp += (targetAmp - ctrl.bobAmp) * Math.min(1, 8 * dt)
     ctrl.bob += dt * (2.0 + sp * 1.9)
 
-    camera.position.set(ctrl.pos.x, EYE + Math.sin(ctrl.bob * 2) * ctrl.bobAmp, ctrl.pos.z)
+    // follow the ground height (stairs ramp, beach) with smoothing
+    const gy = groundY(ctrl.pos.x, ctrl.pos.z)
+    ctrl.pos.y += (gy - ctrl.pos.y) * Math.min(1, 10 * dt)
+
+    camera.position.set(ctrl.pos.x, ctrl.pos.y + EYE + Math.sin(ctrl.bob * 2) * ctrl.bobAmp, ctrl.pos.z)
     camera.rotation.set(ctrl.pitch, ctrl.yaw, 0)
   }
 
@@ -967,11 +1030,24 @@ export function useCycladesScene(containerRef) {
   function createSea() {
     const CLIFF_Z = -19.5, CLIFF_X = 13.4
     const cliffMat = new THREE.MeshStandardMaterial({ color: 0xc3b89f, roughness: 0.96 })
-    // north cliff face (drop from the overlook plaza)
-    const cliffN = new THREE.Mesh(new THREE.BoxGeometry(56, 9, 1.2), cliffMat)
-    cliffN.position.set(-13.3, -4.5, CLIFF_Z - 0.6)
-    cliffN.receiveShadow = true
-    scene.add(cliffN)
+    // north cliff face, split around the stair trench gap (x -11.7..-6.9)
+    const cliffNW = new THREE.Mesh(new THREE.BoxGeometry(29.6, 9, 1.2), cliffMat)
+    cliffNW.position.set(-26.5, -4.5, CLIFF_Z - 0.6)
+    cliffNW.receiveShadow = true
+    scene.add(cliffNW)
+    const cliffNE = new THREE.Mesh(new THREE.BoxGeometry(21.6, 9, 1.2), cliffMat)
+    cliffNE.position.set(3.9, -4.5, CLIFF_Z - 0.6)
+    cliffNE.receiveShadow = true
+    scene.add(cliffNE)
+    // stair trench cliff cheeks: the cut faces where the north cliff was opened
+    const cheekW = new THREE.Mesh(new THREE.BoxGeometry(0.9, 9, 5.6), cliffMat)
+    cheekW.position.set(-11.65, -4.5, -22.2)
+    cheekW.receiveShadow = true
+    scene.add(cheekW)
+    const cheekE = new THREE.Mesh(new THREE.BoxGeometry(0.9, 9, 5.6), cliffMat)
+    cheekE.position.set(-6.95, -4.5, -22.2)
+    cheekE.receiveShadow = true
+    scene.add(cheekE)
     // east cliff face (drop from the sea terrace)
     const cliffE = new THREE.Mesh(new THREE.BoxGeometry(1.2, 9, 92), cliffMat)
     cliffE.position.set(CLIFF_X + 0.6, -4.5, 26)
@@ -999,13 +1075,20 @@ export function useCycladesScene(containerRef) {
     const foamMat = new THREE.MeshStandardMaterial({
       map: foamMapRef, transparent: true, opacity: 0.85, roughness: 0.4, fog: false, depthWrite: false
     })
-    const foamWallN = new THREE.Mesh(new THREE.PlaneGeometry(56, 1.6), foamMat)
-    foamWallN.position.set(-13.3, -7.65, CLIFF_Z - 1.17)
-    scene.add(foamWallN)
-    const foamFloorN = new THREE.Mesh(new THREE.PlaneGeometry(56, 1.0), foamMat)
-    foamFloorN.rotation.x = -Math.PI / 2
-    foamFloorN.position.set(-13.3, -7.985, CLIFF_Z - 1.4)
-    scene.add(foamFloorN)
+    const foamWallNW = new THREE.Mesh(new THREE.PlaneGeometry(29.6, 1.6), foamMat)
+    foamWallNW.position.set(-26.5, -7.65, CLIFF_Z - 1.17)
+    scene.add(foamWallNW)
+    const foamWallNE = new THREE.Mesh(new THREE.PlaneGeometry(21.6, 1.6), foamMat)
+    foamWallNE.position.set(3.9, -7.65, CLIFF_Z - 1.17)
+    scene.add(foamWallNE)
+    const foamFloorNW = new THREE.Mesh(new THREE.PlaneGeometry(29.6, 1.0), foamMat)
+    foamFloorNW.rotation.x = -Math.PI / 2
+    foamFloorNW.position.set(-26.5, -7.985, CLIFF_Z - 1.4)
+    scene.add(foamFloorNW)
+    const foamFloorNE = new THREE.Mesh(new THREE.PlaneGeometry(21.6, 1.0), foamMat)
+    foamFloorNE.rotation.x = -Math.PI / 2
+    foamFloorNE.position.set(3.9, -7.985, CLIFF_Z - 1.4)
+    scene.add(foamFloorNE)
     const foamWallE = new THREE.Mesh(new THREE.PlaneGeometry(92, 1.6), foamMat)
     foamWallE.rotation.y = -Math.PI / 2
     foamWallE.position.set(CLIFF_X + 1.17, -7.65, 26)
@@ -1100,10 +1183,12 @@ export function useCycladesScene(containerRef) {
 
     // [x1, x2, z1, z2, height] — every block fully encloses the non-walkable side of a walk rect
     const blocks = [
-      // left column (faces +x toward the street / plaza)
-      [-7.4, -2.7, -19.5, -16, 7.5],
-      [-7.4, -2.7, -16, -11.5, 10.5],
-      [-7.4, -2.7, -11.5, -7.5, 8.5],
+      // left column (faces +x toward the street / plaza); split at z -12.5..-8.5 for the shore alley
+      [-7.4, -2.7, -20, -16, 7.5],
+      [-7.4, -2.7, -16, -12.5, 10.5],
+      [-7.4, -2.7, -8.5, -7.5, 8.5],
+      [-15.4, -11.2, -20, -8.5, 7.2],   // shore alley west wall (both legs, to the cliff edge)
+      [-11.2, -7.4, -8.5, -4.65, 7.0],  // shore alley upper-leg south closure
       [-9.4, -6.5, -4.65, 1.5, 9.0],    // plaza west wall (bell tower sits at its north end)
       [-7.4, -2.7, 1.5, 4.8, 7.0],
       [-8.2, -7.0, 4.8, 7.8, 6.5],      // left alley dead end (blue door)
@@ -1140,7 +1225,7 @@ export function useCycladesScene(containerRef) {
     const far = [
       [-12.4, -3.2, 4.5, 4.5, 6.5],
       [-14.5, 1.5, 5.5, 5.5, 9.0],
-      [-12.0, -15.5, 4.5, 6.5, 8.0],
+      [-19.5, -15.5, 4.5, 6.5, 8.0],
       [-13.5, 20.5, 4.5, 5.0, 6.0],
       [-12.8, 30.0, 4.0, 4.0, 7.5]
     ]
@@ -1211,9 +1296,197 @@ export function useCycladesScene(containerRef) {
       cap.castShadow = true
       scene.add(cap)
     }
-    parapet(16, 0.35, -4, -19.55)   // overlook: across the cliff edge
+    // overlook parapet: split with a gap where the stair trench passes (x -11.2..-7.4)
+    parapet(0.8, 0.35, -11.6, -19.55)  // west stub
+    parapet(11.4, 0.35, -1.7, -19.55)  // east run across the overlook
     parapet(0.35, 10.5, 13.25, -2.75) // terrace: along the east cliff
     parapet(5.8, 0.35, 10.3, -8.05)  // terrace north return
+  }
+
+  // ---------- shore path: alley dressing + cliff stair trench down to the cove ----------
+
+  function createShorePath() {
+    // door + windows dressing the shore alley walls
+    // west wall (block face x = -11.2, faces +x)
+    addDoorAt(-11.18, 1.1, -10.0, Math.PI / 2, M.wood)
+    addWindowAt(-11.18, 3.6, -13.5, Math.PI / 2, { planter: true })
+    addWindowAt(-11.18, 3.2, -17.0, Math.PI / 2, { woodShutter: true })
+    // north-leg east wall (block face x = -7.4, faces -x)
+    addWindowAt(-7.42, 3.2, -17.5, -Math.PI / 2, {})
+    addDoorAt(-7.42, 1.08, -15.5, -Math.PI / 2, M.woodDark)
+    // upper-leg south wall (block face z = -8.5, faces +z)
+    addWindowAt(-4.5, 3.2, -8.48, 0, { planter: true })
+    // upper-leg north wall (block face z = -12.5, faces -z)
+    addWindowAt(-4.8, 4.4, -12.52, Math.PI, {})
+    addDoorAt(-6.2, 1.1, -12.52, Math.PI, M.woodDark)
+
+    // lantern post at the L junction + votive lamp on the west wall
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 2.3, 8), M.woodDark)
+    post.position.set(-11.0, 1.15, -9.1)
+    post.castShadow = true
+    scene.add(post)
+    const lantern = new THREE.Mesh(
+      new THREE.BoxGeometry(0.26, 0.32, 0.26),
+      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.3 })
+    )
+    lantern.position.set(-11.0, 2.44, -9.1)
+    scene.add(lantern)
+    const capT = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.15, 4), M.woodDark)
+    capT.position.set(-11.0, 2.67, -9.1)
+    capT.rotation.y = Math.PI / 4
+    scene.add(capT)
+
+    const lampMat = new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.5, metalness: 0.3 })
+    const lamp = new THREE.Mesh(new THREE.LatheGeometry([
+      new THREE.Vector2(0.02, 0), new THREE.Vector2(0.09, 0.015), new THREE.Vector2(0.11, 0.05),
+      new THREE.Vector2(0.09, 0.07), new THREE.Vector2(0.05, 0.075), new THREE.Vector2(0.045, 0.1)
+    ], 12), lampMat)
+    lamp.position.set(-10.98, 1.78, -11.4)
+    lamp.castShadow = true
+    scene.add(lamp)
+    const flame = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 6), new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffa040, emissiveIntensity: 2.4 }))
+    flame.position.set(-10.98, 1.9, -11.4)
+    flame.userData.i = 1
+    scene.add(flame)
+    if (flames) flames.push(flame)
+    else flames = [flame]
+    const shelf = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.6), new THREE.MeshStandardMaterial({ color: 0x9a9284, roughness: 0.95 }))
+    shelf.position.set(-10.99, 1.75, -11.4)
+    shelf.castShadow = true
+    scene.add(shelf)
+
+    // ---- cliff stair trench ----
+    // retaining walls flanking the descent (from the cove sand up to cliff grade + parapet)
+    const wallMat = M.plaster
+    const wallW = new THREE.Mesh(new THREE.BoxGeometry(0.5, 7.8, 11.0), wallMat)
+    wallW.position.set(-11.45, -3.3, -24.9)
+    wallW.castShadow = true
+    wallW.receiveShadow = true
+    scene.add(wallW)
+    const wallE = new THREE.Mesh(new THREE.BoxGeometry(0.5, 7.8, 9.0), wallMat)
+    wallE.position.set(-7.15, -3.3, -24.5)
+    wallE.castShadow = true
+    wallE.receiveShadow = true
+    scene.add(wallE)
+    for (const [wx, wz, wl] of [[-11.45, -24.9, 11.0], [-7.15, -24.5, 9.0]]) {
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.1, wl + 0.08), M.white)
+      cap.position.set(wx, 0.65, wz)
+      cap.castShadow = true
+      scene.add(cap)
+    }
+
+    // cliff-top landing bridging the base plane edge to the first step
+    const landing = new THREE.Mesh(new THREE.BoxGeometry(3.8, 7.2, 0.9), wallMat)
+    landing.position.set(-9.3, -3.6, -19.75)
+    landing.receiveShadow = true
+    scene.add(landing)
+
+    // 12 stone steps descending north (rise 0.6, run 0.867 — matches the groundY ramp)
+    const STEPS = 12
+    const run = (STAIR.zTop - STAIR.zBot) / STEPS
+    for (let i = 0; i < STEPS; i++) {
+      const top = -0.6 * (i + 1)
+      const h = top - BEACH_Y
+      if (h <= 0.01) break
+      const zMid = STAIR.zTop - (i + 0.5) * run
+      const step = new THREE.Mesh(new THREE.BoxGeometry(3.8, h, run), wallMat)
+      step.position.set(-9.3, BEACH_Y + h / 2, zMid)
+      step.castShadow = true
+      step.receiveShadow = true
+      scene.add(step)
+      // bright nosing on each step edge
+      const nose = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.06, 0.1), M.white)
+      nose.position.set(-9.3, top + 0.03, zMid - run / 2 + 0.06)
+      scene.add(nose)
+    }
+  }
+
+  // ---------- cove beach: sand below the northwest cliff ----------
+
+  function createBeach() {
+    // sand floor (tucked under the cliff face at the south edge)
+    const sand = new THREE.Mesh(new THREE.PlaneGeometry(29, 19.2), M.sand)
+    sand.rotation.x = -Math.PI / 2
+    sand.position.set(-12, BEACH_Y, -29.4)
+    sand.receiveShadow = true
+    scene.add(sand)
+    // wet sand band along the waterline
+    const wet = new THREE.Mesh(new THREE.PlaneGeometry(29, 3.4), M.wetSand)
+    wet.rotation.x = -Math.PI / 2
+    wet.position.set(-12, BEACH_Y + 0.02, -37.3)
+    scene.add(wet)
+    // foam line where the water meets the sand
+    foamMapRef = foamMapRef || toTex(makeFoamCanvas())
+    const foamMat = new THREE.MeshStandardMaterial({
+      map: foamMapRef, transparent: true, opacity: 0.85, roughness: 0.4, depthWrite: false
+    })
+    foamMapRef.wrapS = foamMapRef.wrapT = THREE.RepeatWrapping
+    const foamLine = new THREE.Mesh(new THREE.PlaneGeometry(29, 1.1), foamMat)
+    foamLine.rotation.x = -Math.PI / 2
+    foamLine.position.set(-12, BEACH_Y - 0.2, -38.9)
+    scene.add(foamLine)
+
+    // rock outcrops closing the cove's east and west ends
+    const outcrops = [
+      [-28.5, -25.5, 3.5, 4.0, 3.0], [-29, -33, 4.0, 5.0, 3.4], [-28, -37.5, 3.0, 3.6, 3.0],
+      [4.0, -24, 3.0, 3.5, 3.0], [4.5, -30, 3.5, 4.5, 3.2], [3.8, -36.5, 2.8, 3.2, 2.8]
+    ]
+    for (const [x, z, sx, sy, sz] of outcrops) {
+      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(1, 0), M.rock)
+      rock.scale.set(sx / 2, sy / 2, sz / 2)
+      rock.position.set(x, -8 + sy / 2 - 0.3, z)
+      rock.rotation.set(vhash(x, 0, z) * 0.4, vhash(0, z, x) * Math.PI, vhash(z, x, 0) * 0.4)
+      rock.castShadow = true
+      rock.receiveShadow = true
+      scene.add(rock)
+    }
+    // scattered small boulders on the sand
+    for (const [x, z, s] of [[-15, -36.2, 0.5], [-19.5, -27.5, 0.38], [0.5, -31, 0.45], [-6, -33.5, 0.3]]) {
+      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(s, 0), M.rock)
+      rock.position.set(x, BEACH_Y + s * 0.4, z)
+      rock.rotation.set(Math.random(), Math.random() * Math.PI, Math.random())
+      rock.castShadow = true
+      scene.add(rock)
+    }
+
+    // pulled-up rowboat resting on the sand
+    const boat = new THREE.Group()
+    const hull = new THREE.Mesh(makeLoft([
+      { x: -1.5, cy: 0, cz: 0, ry: 0.28, rz: 0.42 },
+      { x: -0.9, cy: 0, cz: 0, ry: 0.34, rz: 0.55 },
+      { x: 0, cy: 0, cz: 0, ry: 0.36, rz: 0.6 },
+      { x: 0.9, cy: 0, cz: 0, ry: 0.3, rz: 0.5 },
+      { x: 1.4, cy: 0.02, cz: 0, ry: 0.2, rz: 0.3 },
+      { x: 1.62, cy: 0.05, cz: 0, ry: 0.08, rz: 0.12 }
+    ], 12), M.woodDark)
+    hull.castShadow = true
+    boat.add(hull)
+    for (const bx of [-0.5, 0.5]) {
+      const thwart = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.05, 1.0), M.wood)
+      thwart.position.set(bx, 0.18, 0)
+      boat.add(thwart)
+    }
+    boat.position.set(-9.5, BEACH_Y + 0.16, -36)
+    boat.rotation.y = 0.5
+    boat.rotation.z = 0.05
+    scene.add(boat)
+
+    // driftwood
+    const dw1 = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 2.0, 7), M.driftwood)
+    dw1.rotation.set(0, 0.4, Math.PI / 2)
+    dw1.position.set(-4.5, BEACH_Y + 0.08, -32.5)
+    dw1.castShadow = true
+    scene.add(dw1)
+    const dw2 = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 1.4, 7), M.driftwood)
+    dw2.rotation.set(0, -0.7, Math.PI / 2)
+    dw2.position.set(-13.5, BEACH_Y + 0.07, -30.8)
+    dw2.castShadow = true
+    scene.add(dw2)
+    const dw3 = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.12, 0.18), M.driftwood)
+    dw3.rotation.y = 1.2
+    dw3.position.set(-17, BEACH_Y + 0.07, -34)
+    dw3.castShadow = true
+    scene.add(dw3)
   }
 
   // ---------- bell tower at the plaza's northwest corner ----------
@@ -1323,80 +1596,81 @@ export function useCycladesScene(containerRef) {
 
   // ---------- windows + doors dressing the walkway-facing walls ----------
 
+  // window / door dressers shared by the town and the shore path
+  function addWindowAt(px, py, pz, ry, opt = {}) {
+    const g = new THREE.Group()
+    g.position.set(px, py, pz)
+    g.rotation.y = ry
+    // white reveal frame
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 1.52, 0.07), M.white)
+    frame.position.z = 0.0
+    frame.castShadow = true
+    g.add(frame)
+    // dark recess
+    const recess = new THREE.Mesh(new THREE.BoxGeometry(0.94, 1.3, 0.1), new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.9 }))
+    recess.position.z = 0.05
+    g.add(recess)
+    // open shutters
+    const shutMat = opt.woodShutter ? M.wood : M.shutter
+    for (const side of [-1, 1]) {
+      const sh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 1.28, 0.05), shutMat)
+      sh.position.set(side * 0.72, 0, 0.12)
+      sh.rotation.y = side * -0.55
+      sh.castShadow = true
+      g.add(sh)
+    }
+    // lintel bar
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.1, 0.12), M.white)
+    lintel.position.set(0, 0.82, 0.1)
+    g.add(lintel)
+    if (opt.planter) {
+      const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.22, 0.26, 10), M.terra)
+      pot.position.set(0, -0.92, 0.18)
+      pot.castShadow = true
+      g.add(pot)
+      for (let i = 0; i < 4; i++) {
+        const leaf = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.16), M.leaf)
+        leaf.position.set((Math.random() - 0.5) * 0.4, -0.72 + Math.random() * 0.12, 0.14 + (Math.random() - 0.5) * 0.2)
+        leaf.rotation.set(Math.random() * 0.8 - 0.4, Math.random() * Math.PI, Math.random() * 0.6 - 0.3)
+        g.add(leaf)
+      }
+    }
+    scene.add(g)
+  }
+
+  function addDoorAt(px, py, pz, ry, mat = M.woodDark) {
+    const g = new THREE.Group()
+    g.position.set(px, py, pz)
+    g.rotation.y = ry
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(1.42, 2.34, 0.1), M.white)
+    g.add(frame)
+    const leaf = new THREE.Mesh(new THREE.BoxGeometry(1.14, 2.14, 0.09), mat)
+    leaf.position.z = 0.04
+    leaf.castShadow = true
+    g.add(leaf)
+    const knob = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.4, metalness: 0.6 }))
+    knob.position.set(0.42, 0, 0.1)
+    g.add(knob)
+    scene.add(g)
+  }
+
   function createWindows() {
-    const addWindow = (px, py, pz, ry, opt = {}) => {
-      const g = new THREE.Group()
-      g.position.set(px, py, pz)
-      g.rotation.y = ry
-      // white reveal frame
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 1.52, 0.07), M.white)
-      frame.position.z = 0.0
-      frame.castShadow = true
-      g.add(frame)
-      // dark recess
-      const recess = new THREE.Mesh(new THREE.BoxGeometry(0.94, 1.3, 0.1), new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.9 }))
-      recess.position.z = 0.05
-      g.add(recess)
-      // open shutters
-      const shutMat = opt.woodShutter ? M.wood : M.shutter
-      for (const side of [-1, 1]) {
-        const sh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 1.28, 0.05), shutMat)
-        sh.position.set(side * 0.72, 0, 0.12)
-        sh.rotation.y = side * -0.55
-        sh.castShadow = true
-        g.add(sh)
-      }
-      // lintel bar
-      const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.1, 0.12), M.white)
-      lintel.position.set(0, 0.82, 0.1)
-      g.add(lintel)
-      if (opt.planter) {
-        const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.22, 0.26, 10), M.terra)
-        pot.position.set(0, -0.92, 0.18)
-        pot.castShadow = true
-        g.add(pot)
-        for (let i = 0; i < 4; i++) {
-          const leaf = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.16), M.leaf)
-          leaf.position.set((Math.random() - 0.5) * 0.4, -0.72 + Math.random() * 0.12, 0.14 + (Math.random() - 0.5) * 0.2)
-          leaf.rotation.set(Math.random() * 0.8 - 0.4, Math.random() * Math.PI, Math.random() * 0.6 - 0.3)
-          g.add(leaf)
-        }
-      }
-      scene.add(g)
-    }
-
-    const addDoor = (px, py, pz, ry, mat = M.woodDark) => {
-      const g = new THREE.Group()
-      g.position.set(px, py, pz)
-      g.rotation.y = ry
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.42, 2.34, 0.1), M.white)
-      g.add(frame)
-      const leaf = new THREE.Mesh(new THREE.BoxGeometry(1.14, 2.14, 0.09), mat)
-      leaf.position.z = 0.04
-      leaf.castShadow = true
-      g.add(leaf)
-      const knob = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.4, metalness: 0.6 }))
-      knob.position.set(0.42, 0, 0.1)
-      g.add(knob)
-      scene.add(g)
-    }
-
     // left column faces (+x), street side
     for (const [z, y, opt] of [
       [-17.8, 3.2, {}], [-14.2, 4.6, { planter: true }], [-9.6, 3.4, { woodShutter: true }],
       [2.6, 3.0, { planter: true }], [9.8, 3.4, {}], [15.2, 4.2, { planter: true }],
       [21.4, 3.2, { woodShutter: true }], [27.0, 4.6, {}], [31.8, 3.4, { planter: true }]
     ]) {
-      addWindow(-2.72, y, z, Math.PI / 2, opt)
+      addWindowAt(-2.72, y, z, Math.PI / 2, opt)
     }
     // plaza west wall faces (+x)
-    addWindow(-6.52, 3.6, -4.6, Math.PI / 2, { planter: true })
-    addWindow(-6.52, 5.9, 0.4, Math.PI / 2, {})
-    addWindow(-6.52, 4.3, -6.4, Math.PI / 2, { planter: true })
-    addDoor(-6.52, 1.1, -1.6, Math.PI / 2, M.wood)
+    addWindowAt(-6.52, 3.6, -4.6, Math.PI / 2, { planter: true })
+    addWindowAt(-6.52, 5.9, 0.4, Math.PI / 2, {})
+    addWindowAt(-6.52, 4.3, -6.4, Math.PI / 2, { planter: true })
+    addDoorAt(-6.52, 1.1, -1.6, Math.PI / 2, M.wood)
     // left alley dead end: blue door + window above
-    addDoor(-7.0 + 0.02, 1.12, 6.3, Math.PI / 2, M.blue)
-    addWindow(-7.02, 3.9, 6.3, Math.PI / 2, { woodShutter: true })
+    addDoorAt(-7.0 + 0.02, 1.12, 6.3, Math.PI / 2, M.blue)
+    addWindowAt(-7.02, 3.9, 6.3, Math.PI / 2, { woodShutter: true })
 
     // right column faces (-x), street side
     for (const [z, y, opt] of [
@@ -1404,19 +1678,19 @@ export function useCycladesScene(containerRef) {
       [2.4, 3.0, {}], [8.4, 3.8, { planter: true }], [14.6, 3.2, { woodShutter: true }],
       [20.6, 4.4, {}], [26.4, 3.4, { planter: true }], [31.6, 4.0, {}]
     ]) {
-      addWindow(2.72, y, z, -Math.PI / 2, opt)
+      addWindowAt(2.72, y, z, -Math.PI / 2, opt)
     }
     // right alley: wood door on the south wall face + window on the north wall
-    addDoor(4.4, 1.08, -0.8 - 0.02, Math.PI, M.wood)
-    addWindow(5.8, 2.7, -3.2 + 0.02, 0, { planter: true })
+    addDoorAt(4.4, 1.08, -0.8 - 0.02, Math.PI, M.wood)
+    addWindowAt(5.8, 2.7, -3.2 + 0.02, 0, { planter: true })
 
     // sea terrace framing walls
-    addWindow(9.0, 3.0, -8 + 0.02, 0, { planter: true })
-    addWindow(11.6, 3.7, -8 + 0.02, 0, { woodShutter: true })
-    addWindow(9.2, 2.9, 2.5 - 0.02, Math.PI, { planter: true })
-    addWindow(11.5, 3.5, 2.5 - 0.02, Math.PI, {})
+    addWindowAt(9.0, 3.0, -8 + 0.02, 0, { planter: true })
+    addWindowAt(11.6, 3.7, -8 + 0.02, 0, { woodShutter: true })
+    addWindowAt(9.2, 2.9, 2.5 - 0.02, Math.PI, { planter: true })
+    addWindowAt(11.5, 3.5, 2.5 - 0.02, Math.PI, {})
     // terrace taverna door
-    addDoor(8.2, 1.1, 2.5 - 0.02, Math.PI, M.woodDark)
+    addDoorAt(8.2, 1.1, 2.5 - 0.02, Math.PI, M.woodDark)
   }
 
   // ---------- bougainvillea: trunk + instanced bract/leaf cards with GPU sway ----------
@@ -1671,7 +1945,8 @@ export function useCycladesScene(containerRef) {
     const CFG = [
       { cx: 0, cy: 13, cz: -8, r: 11, speed: 0.32, phase: 0 },
       { cx: 26, cy: 10, cz: -38, r: 16, speed: 0.24, phase: 2.2 },
-      { cx: -4, cy: 9, cz: 16, r: 8, speed: 0.4, phase: 4.1 }
+      { cx: -4, cy: 9, cz: 16, r: 8, speed: 0.4, phase: 4.1 },
+      { cx: -12, cy: 3.5, cz: -30, r: 9, speed: 0.36, phase: 5.4 }
     ]
     gulls = []
     for (const cfg of CFG) {
