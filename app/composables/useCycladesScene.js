@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { LoftGeometry } from 'three/addons/geometries/LoftGeometry.js'
 import { createNoise2D } from 'simplex-noise'
-import { createGull, createGullMaterials, updateGull } from '../models/gull'
+import { createGull, createGullMaterials, createPerchedGull, updateGull, updatePerchedGull } from '../models/gull'
 
 // ---------- layout constants ----------
 // FPS walkthrough: the village is designed to be walked, not looked at from one spot.
@@ -514,6 +514,257 @@ function makeSandCanvas(S = 512) {
   return c
 }
 
+// soft radial contact shadow (black center -> transparent edge)
+function makeContactShadowCanvas(S = 128) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const g = ctx.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2)
+  g.addColorStop(0, 'rgba(0,0,0,0.62)')
+  g.addColorStop(0.45, 'rgba(0,0,0,0.34)')
+  g.addColorStop(0.75, 'rgba(0,0,0,0.12)')
+  g.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, S, S)
+  return c
+}
+
+// wall base grime: damp band fading upward
+function makeWallGrimeCanvas(W = 256, H = 128) {
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d')
+  const g = ctx.createLinearGradient(0, H, 0, 0)
+  g.addColorStop(0, 'rgba(58,50,38,0.68)')
+  g.addColorStop(0.35, 'rgba(66,58,46,0.42)')
+  g.addColorStop(0.72, 'rgba(78,70,56,0.16)')
+  g.addColorStop(1, 'rgba(78,70,56,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, W, H)
+  for (let i = 0; i < 140; i++) {
+    ctx.fillStyle = `rgba(48,42,32,${0.04 + Math.random() * 0.12})`
+    ctx.fillRect(Math.random() * W, H * 0.35 + Math.random() * H * 0.65, 1 + Math.random() * 2, 2 + Math.random() * 9)
+  }
+  return c
+}
+
+// transparent weathering decal: stains, salt streaks, cracks
+function makeWeatheringCanvas(S = 256) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  for (let i = 0; i < 9; i++) {
+    const x = Math.random() * S
+    const y = Math.random() * S
+    const r = 18 + Math.random() * 72
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, `rgba(68,60,46,${0.07 + Math.random() * 0.15})`)
+    g.addColorStop(0.65, `rgba(68,60,46,${0.03 + Math.random() * 0.07})`)
+    g.addColorStop(1, 'rgba(68,60,46,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+  for (let i = 0; i < 7; i++) {
+    const x = Math.random() * S
+    const y = Math.random() * S * 0.5
+    const len = 35 + Math.random() * 120
+    const g = ctx.createLinearGradient(x, y, x, y + len)
+    g.addColorStop(0, 'rgba(255,255,250,0.22)')
+    g.addColorStop(1, 'rgba(255,255,250,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x, y, 2 + Math.random() * 4, len)
+  }
+  ctx.strokeStyle = 'rgba(52,45,36,0.32)'
+  ctx.lineWidth = 1
+  for (let i = 0; i < 4; i++) {
+    let x = Math.random() * S
+    let y = Math.random() * S * 0.35
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    for (let j = 0; j < 5; j++) {
+      x += (Math.random() - 0.5) * 22
+      y += 10 + Math.random() * 22
+      ctx.lineTo(x, y)
+    }
+    ctx.stroke()
+  }
+  return c
+}
+
+// shutter with horizontal slats
+function makeShutterCanvas(base, S = 128) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = base
+  ctx.fillRect(0, 0, S, S)
+  for (let i = 0; i < 24; i++) {
+    ctx.fillStyle = `rgba(0,0,0,${0.03 + Math.random() * 0.08})`
+    ctx.fillRect(0, Math.random() * S, S, 1 + Math.random() * 2)
+  }
+  for (let i = 0; i < 5; i++) {
+    const y = S * (0.1 + i * 0.18)
+    ctx.fillStyle = 'rgba(0,0,0,0.24)'
+    ctx.fillRect(0, y, S, 3)
+    ctx.fillStyle = 'rgba(255,255,255,0.1)'
+    ctx.fillRect(0, y + 3, S, 2)
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,0.38)'
+  ctx.lineWidth = 7
+  ctx.strokeRect(3, 3, S - 6, S - 6)
+  return c
+}
+
+// awning stripes: cream + aegean blue
+function makeAwningCanvas(W = 256, H = 128) {
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d')
+  const stripe = W / 8
+  for (let i = 0; i < 8; i++) {
+    ctx.fillStyle = i % 2 ? '#4a8ab0' : '#f6f1e5'
+    ctx.fillRect(i * stripe, 0, stripe + 1, H)
+  }
+  for (let i = 0; i < 400; i++) {
+    ctx.fillStyle = Math.random() < 0.5 ? 'rgba(0,0,0,0.04)' : 'rgba(255,255,255,0.05)'
+    ctx.fillRect(Math.random() * W, Math.random() * H, 1 + Math.random() * 3, 1)
+  }
+  return c
+}
+
+// chalkboard menu
+function makeMenuCanvas(S = 128) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#22302a'
+  ctx.fillRect(0, 0, S, S)
+  ctx.strokeStyle = 'rgba(240,230,200,0.75)'
+  ctx.lineWidth = 2
+  ctx.strokeRect(7, 7, S - 14, S - 14)
+  ctx.fillStyle = '#f2ead6'
+  ctx.textAlign = 'center'
+  ctx.font = 'bold 15px Georgia'
+  ctx.fillText('TAVERNA', S / 2, 30)
+  ctx.font = '10px Georgia'
+  ctx.fillText('grilled octopus', S / 2, 50)
+  ctx.fillText('fava  ·  olives', S / 2, 66)
+  ctx.fillText('ouzo  ·  wine', S / 2, 82)
+  ctx.strokeStyle = 'rgba(240,230,200,0.5)'
+  ctx.lineWidth = 1
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath()
+    ctx.moveTo(S * 0.22, S * 0.6 + i * 14)
+    ctx.lineTo(S * 0.78, S * 0.6 + i * 14)
+    ctx.stroke()
+  }
+  return c
+}
+
+// enamel house number plate
+function makeHouseNumberCanvas(n, S = 64) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#f4f1e6'
+  ctx.fillRect(0, 0, S, S)
+  ctx.fillStyle = '#2a5aa8'
+  ctx.fillRect(4, 4, S - 8, S - 8)
+  ctx.fillStyle = '#f4f1e6'
+  ctx.font = `bold ${Math.floor(S * 0.55)}px Georgia`
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(String(n), S / 2, S / 2 + 2)
+  return c
+}
+
+// window glass: dark interior with a faint sky reflection
+function makeWindowGlassCanvas(W = 128, H = 128) {
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d')
+  const g = ctx.createLinearGradient(0, 0, 0, H)
+  g.addColorStop(0, '#2a3c4e')
+  g.addColorStop(0.6, '#1a2733')
+  g.addColorStop(1, '#101820')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, W, H)
+  ctx.fillStyle = 'rgba(190,220,240,0.13)'
+  ctx.beginPath()
+  ctx.moveTo(0, H * 0.12)
+  ctx.lineTo(W * 0.45, 0)
+  ctx.lineTo(W, H * 0.28)
+  ctx.lineTo(0, H * 0.56)
+  ctx.closePath()
+  ctx.fill()
+  return c
+}
+
+// simple cloth with folds
+function makeClothCanvas(base, S = 64) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = base
+  ctx.fillRect(0, 0, S, S)
+  for (let i = 0; i < 6; i++) {
+    const x = Math.random() * S
+    const g = ctx.createLinearGradient(x, 0, x + 9, 0)
+    g.addColorStop(0, 'rgba(0,0,0,0)')
+    g.addColorStop(0.5, 'rgba(0,0,0,0.12)')
+    g.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x, 0, 9, S)
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.14)'
+  ctx.fillRect(0, S - 4, S, 4)
+  return c
+}
+
+// worn dirt patch for cobbles
+function makeDirtCanvas(S = 128) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  for (let i = 0; i < 6; i++) {
+    const x = Math.random() * S
+    const y = Math.random() * S
+    const r = 18 + Math.random() * 52
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, `rgba(92,78,58,${0.32 + Math.random() * 0.2})`)
+    g.addColorStop(0.7, `rgba(92,78,58,${0.14 + Math.random() * 0.1})`)
+    g.addColorStop(1, 'rgba(92,78,58,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+  for (let i = 0; i < 220; i++) {
+    ctx.fillStyle = Math.random() < 0.5 ? 'rgba(70,58,40,0.24)' : 'rgba(160,140,110,0.2)'
+    ctx.fillRect(Math.random() * S, Math.random() * S, 1 + Math.random() * 3, 1 + Math.random() * 3)
+  }
+  return c
+}
+
+// grass/weed tuft
+function makeWeedCanvas(S = 64) {
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  ctx.lineCap = 'round'
+  for (let i = 0; i < 14; i++) {
+    ctx.strokeStyle = `rgba(${70 + Math.random() * 40},${100 + Math.random() * 40},${45 + Math.random() * 25},${0.7 + Math.random() * 0.25})`
+    ctx.lineWidth = 1 + Math.random() * 1.5
+    const x = S / 2 + (Math.random() - 0.5) * S * 0.42
+    ctx.beginPath()
+    ctx.moveTo(x, S)
+    ctx.quadraticCurveTo(x + (Math.random() - 0.5) * 24, S * 0.55, x + (Math.random() - 0.5) * 32, S * 0.08 + Math.random() * S * 0.25)
+    ctx.stroke()
+  }
+  return c
+}
+
 // flagstone paving: cut slabs in courses with darker grout (subtle, reads as stone at distance)
 function makeFlagstoneCanvas(S = 512) {
   const c = document.createElement('canvas')
@@ -583,6 +834,8 @@ export function useCycladesScene(containerRef) {
   let swayUniforms = []
   let bells = null
   let gulls = null
+  let perchedGull = null
+  let laundryGroups = null
   let flames = null
   let seaMapRef = null
   let foamMapRef = null
@@ -718,7 +971,9 @@ export function useCycladesScene(containerRef) {
     M.white = new THREE.MeshStandardMaterial({ color: 0xfdfcf6, roughness: 0.85 })
     M.wood = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#7a5a38')), roughness: 0.8 })
     M.woodDark = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#5a4632')), roughness: 0.85 })
-    M.shutter = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#2e6b6b')), roughness: 0.75 })
+    M.shutter = new THREE.MeshStandardMaterial({ map: toTex(makeShutterCanvas('#2e6b6b')), roughness: 0.75 })
+    M.woodShutter = new THREE.MeshStandardMaterial({ map: toTex(makeShutterCanvas('#7a5a38')), roughness: 0.8 })
+    M.windowGlass = new THREE.MeshStandardMaterial({ map: toTex(makeWindowGlassCanvas()), roughness: 0.16, metalness: 0.15 })
     M.blue = new THREE.MeshStandardMaterial({ color: 0x2a5aa8, roughness: 0.55 })
     M.dome = new THREE.MeshStandardMaterial({ color: 0x3f6fb5, roughness: 0.5 })
     M.terra = new THREE.MeshStandardMaterial({ map: toTex(makeTerracottaCanvas()), roughness: 0.85 })
@@ -731,7 +986,33 @@ export function useCycladesScene(containerRef) {
     M.wetSand = new THREE.MeshStandardMaterial({ color: 0x9b8a6a, roughness: 0.55, transparent: true, opacity: 0.5 })
     M.rock = new THREE.MeshStandardMaterial({ color: 0x8d8578, roughness: 0.95 })
     M.driftwood = new THREE.MeshStandardMaterial({ color: 0x8a7a66, roughness: 0.9 })
-    texAssets.push(M.wood.map, M.woodDark.map, M.shutter.map, M.terra.map, M.leaf.map)
+
+    // detail-pass materials: contact shadows, weathering, trim, taverna, laundry
+    M.contactShadow = new THREE.MeshBasicMaterial({ map: toTex(makeContactShadowCanvas()), transparent: true, depthWrite: false, opacity: 0.9 })
+    M.wallGrime = new THREE.MeshBasicMaterial({ map: toTex(makeWallGrimeCanvas()), transparent: true, depthWrite: false, opacity: 0.95 })
+    M.weathering = new THREE.MeshBasicMaterial({ map: toTex(makeWeatheringCanvas()), transparent: true, depthWrite: false, opacity: 0.8 })
+    M.dirt = new THREE.MeshBasicMaterial({ map: toTex(makeDirtCanvas()), transparent: true, depthWrite: false, opacity: 0.95 })
+    M.weed = new THREE.MeshStandardMaterial({ map: toTex(makeWeedCanvas()), alphaTest: 0.3, side: THREE.DoubleSide, roughness: 0.9 })
+    M.iron = new THREE.MeshStandardMaterial({ color: 0x3a3a36, roughness: 0.55, metalness: 0.55 })
+    M.downspout = new THREE.MeshStandardMaterial({ color: 0xa8a49a, roughness: 0.7, metalness: 0.1 })
+    M.cable = new THREE.MeshStandardMaterial({ color: 0x2a2724, roughness: 0.7 })
+    M.awning = new THREE.MeshStandardMaterial({ map: toTex(makeAwningCanvas()), side: THREE.DoubleSide, roughness: 0.82 })
+    M.menu = new THREE.MeshStandardMaterial({ map: toTex(makeMenuCanvas()), roughness: 0.8 })
+    M.plantGreen = new THREE.MeshStandardMaterial({ color: 0x4e7a3d, roughness: 0.9 })
+    M.geranium = new THREE.MeshStandardMaterial({ color: 0xc23a4a, roughness: 0.75 })
+    M.soil = new THREE.MeshStandardMaterial({ color: 0x3a2c1c, roughness: 0.98 })
+    M.bottleGreen = new THREE.MeshStandardMaterial({ color: 0x2a5a32, roughness: 0.25, metalness: 0.1 })
+    M.glassCup = new THREE.MeshStandardMaterial({ color: 0xe8f0f0, roughness: 0.12, metalness: 0.05, transparent: true, opacity: 0.55 })
+    M.bulb = new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb050, emissiveIntensity: 1.8, roughness: 0.4 })
+    M.laundryWhite = new THREE.MeshStandardMaterial({ map: toTex(makeClothCanvas('#f2efe4')), side: THREE.DoubleSide, roughness: 0.9 })
+    M.laundryBlue = new THREE.MeshStandardMaterial({ map: toTex(makeClothCanvas('#6f9fc4')), side: THREE.DoubleSide, roughness: 0.9 })
+    M.laundryRed = new THREE.MeshStandardMaterial({ map: toTex(makeClothCanvas('#b45a50')), side: THREE.DoubleSide, roughness: 0.9 })
+    texAssets.push(
+      M.wood.map, M.woodDark.map, M.shutter.map, M.woodShutter.map, M.terra.map, M.leaf.map,
+      M.windowGlass.map, M.contactShadow.map, M.wallGrime.map, M.weathering.map, M.dirt.map,
+      M.weed.map, M.awning.map, M.menu.map,
+      M.laundryWhite.map, M.laundryBlue.map, M.laundryRed.map
+    )
 
     // ---- build ----
     createGround()
@@ -744,6 +1025,8 @@ export function useCycladesScene(containerRef) {
     createWindows()
     createBougainvillea()
     createProps()
+    createTaverna()
+    createLaundry()
     createFauna()
 
     const onResize = () => {
@@ -777,6 +1060,12 @@ export function useCycladesScene(containerRef) {
         })
       }
       if (gulls) for (const g of gulls) updateGullFlight(g, elapsed)
+      if (perchedGull) updatePerchedGull(perchedGull, elapsed)
+      if (laundryGroups) {
+        laundryGroups.forEach((g, i) => {
+          g.rotation.z = Math.sin(elapsed * 1.1 + i * 1.7) * 0.06
+        })
+      }
       if (flames) for (const f of flames) f.material.emissiveIntensity = 2.2 + Math.sin(elapsed * 13 + f.userData.i) * 0.6
       if (seaMapRef) seaMapRef.offset.x += delta * 0.003
       if (foamMapRef) foamMapRef.offset.x -= delta * 0.012
@@ -899,6 +1188,214 @@ export function useCycladesScene(containerRef) {
     camera.rotation.set(ctrl.pitch, ctrl.yaw, 0)
   }
 
+  // ---------- detail helpers: contact shadows, grime, trim, pipes, props ----------
+
+  function addContactShadow(x, z, sx, sz, y = 0.012) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), M.contactShadow)
+    m.rotation.x = -Math.PI / 2
+    m.scale.set(sx, sz, 1)
+    m.position.set(x, y, z)
+    m.renderOrder = 2
+    scene.add(m)
+  }
+
+  function addWallBaseGrime(x, z, width, ry, y = 0.25, height = 0.6) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), M.wallGrime)
+    m.scale.set(width, height, 1)
+    m.position.set(x, y, z)
+    m.rotation.y = ry
+    m.renderOrder = 1
+    scene.add(m)
+  }
+
+  function addWeatheringDecal(x, z, width, height, ry, y) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), M.weathering)
+    m.scale.set(width, height, 1)
+    m.position.set(x, y, z)
+    m.rotation.y = ry
+    m.renderOrder = 1
+    scene.add(m)
+  }
+
+  function addDownspout(x, z, height, dir = 1) {
+    const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, height, 8), M.downspout)
+    pipe.position.set(x, height / 2, z)
+    pipe.castShadow = true
+    scene.add(pipe)
+    const elbow = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.28, 8), M.downspout)
+    elbow.rotation.z = Math.PI / 2
+    elbow.position.set(x + dir * 0.14, 0.12, z)
+    elbow.castShadow = true
+    scene.add(elbow)
+    for (const y of [1.5, 3.0, height - 0.7]) {
+      const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.05, 0.1), M.iron)
+      bracket.position.set(x, y, z)
+      scene.add(bracket)
+    }
+  }
+
+  function addCable(points, radius = 0.012) {
+    const curve = new THREE.CatmullRomCurve3(points)
+    const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, radius, 5, false), M.cable)
+    scene.add(tube)
+  }
+
+  function addPottedPlant(x, z, scale = 1, flower = true) {
+    const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.28 * scale, 0.22 * scale, 0.42 * scale, 10), M.terra)
+    pot.position.set(x, 0.21 * scale, z)
+    pot.castShadow = true
+    scene.add(pot)
+    const soil = new THREE.Mesh(new THREE.CylinderGeometry(0.25 * scale, 0.25 * scale, 0.03 * scale, 10), M.soil)
+    soil.position.set(x, 0.41 * scale, z)
+    scene.add(soil)
+    const bush = new THREE.Mesh(new THREE.SphereGeometry(0.28 * scale, 10, 8), M.plantGreen)
+    bush.position.set(x, 0.6 * scale, z)
+    bush.scale.set(1, 0.9, 1)
+    bush.castShadow = true
+    scene.add(bush)
+    if (flower) {
+      for (let i = 0; i < 5; i++) {
+        const f = new THREE.Mesh(new THREE.SphereGeometry(0.035 * scale, 6, 5), M.geranium)
+        const a = Math.random() * Math.PI * 2
+        const r = 0.22 * scale
+        f.position.set(x + Math.cos(a) * r, 0.66 * scale + Math.random() * 0.1 * scale, z + Math.sin(a) * r)
+        scene.add(f)
+      }
+    }
+    addContactShadow(x, z, 0.9 * scale, 0.9 * scale)
+  }
+
+  function createLaundry() {
+    const lineZ = 8.5
+    const points = [
+      new THREE.Vector3(-2.7, 3.8, lineZ),
+      new THREE.Vector3(0, 3.4, lineZ + 0.1),
+      new THREE.Vector3(2.7, 3.7, lineZ)
+    ]
+    const curve = new THREE.CatmullRomCurve3(points)
+    const line = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.01, 4, false), M.cable)
+    scene.add(line)
+
+    const cloths = [
+      { t: 0.2, mat: M.laundryWhite, w: 0.7, h: 0.9 },
+      { t: 0.38, mat: M.laundryBlue, w: 0.55, h: 0.7 },
+      { t: 0.55, mat: M.laundryWhite, w: 0.6, h: 0.8 },
+      { t: 0.72, mat: M.laundryRed, w: 0.5, h: 0.65 }
+    ]
+    laundryGroups = []
+    for (const c of cloths) {
+      const p = curve.getPoint(c.t)
+      const g = new THREE.Group()
+      g.position.copy(p)
+      g.rotation.y = (Math.random() - 0.5) * 0.12
+      const cloth = new THREE.Mesh(new THREE.PlaneGeometry(c.w, c.h), c.mat)
+      cloth.position.y = -c.h / 2
+      cloth.castShadow = true
+      g.add(cloth)
+      for (const sx of [-c.w / 2 + 0.04, c.w / 2 - 0.04]) {
+        const pin = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.08, 0.03), M.woodDark)
+        pin.position.set(sx, 0, 0.01)
+        g.add(pin)
+      }
+      scene.add(g)
+      laundryGroups.push(g)
+    }
+  }
+
+  function createTaverna() {
+    // striped awning over the terrace taverna front
+    const canopy = new THREE.Mesh(new THREE.PlaneGeometry(5.4, 2.2), M.awning)
+    canopy.rotation.x = -Math.PI / 2 - 0.12
+    canopy.position.set(9.9, 2.72, 1.4)
+    canopy.castShadow = true
+    scene.add(canopy)
+
+    const valance = new THREE.Mesh(new THREE.PlaneGeometry(5.4, 0.28), M.awning)
+    valance.position.set(9.9, 2.48, 0.3)
+    valance.rotation.y = Math.PI
+    scene.add(valance)
+
+    for (const x of [7.35, 12.45]) {
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 2.55, 8), M.woodDark)
+      pole.position.set(x, 1.275, 0.3)
+      pole.castShadow = true
+      scene.add(pole)
+    }
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 5.2, 8), M.woodDark)
+    rod.rotation.z = Math.PI / 2
+    rod.position.set(9.9, 2.5, 0.3)
+    scene.add(rod)
+
+    // tables + chairs under the awning
+    for (const [tx, tz] of [[8.7, 1.0], [11.4, 0.7]]) {
+      const top = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.48, 0.05, 16), M.wood)
+      top.position.set(tx, 0.76, tz)
+      top.castShadow = true
+      scene.add(top)
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 0.74, 8), M.iron)
+      leg.position.set(tx, 0.37, tz)
+      scene.add(leg)
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.04, 12), M.iron)
+      base.position.set(tx, 0.02, tz)
+      scene.add(base)
+      addContactShadow(tx, tz, 1.3, 1.3)
+
+      for (const dx of [-0.75, 0.75]) {
+        const cx = tx + dx
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.05, 0.42), M.wood)
+        seat.position.set(cx, 0.46, tz)
+        seat.castShadow = true
+        scene.add(seat)
+        const back = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.5, 0.42), M.wood)
+        back.position.set(cx + (dx > 0 ? 0.18 : -0.18), 0.72, tz)
+        back.castShadow = true
+        scene.add(back)
+        for (const [lx, lz] of [[-0.16, -0.16], [0.16, -0.16], [-0.16, 0.16], [0.16, 0.16]]) {
+          const leg2 = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.44, 0.04), M.woodDark)
+          leg2.position.set(cx + lx, 0.22, tz + lz)
+          scene.add(leg2)
+        }
+        addContactShadow(cx, tz, 0.6, 0.6)
+      }
+
+      const bottle = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.035, 0.22, 8), M.bottleGreen)
+      bottle.position.set(tx + 0.15, 0.89, tz - 0.1)
+      scene.add(bottle)
+      for (const [gx, gz] of [[tx - 0.15, tz + 0.1], [tx + 0.05, tz + 0.15]]) {
+        const glass = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.02, 0.1, 8), M.glassCup)
+        glass.position.set(gx, 0.83, gz)
+        scene.add(glass)
+      }
+    }
+
+    // chalkboard menu beside the taverna door
+    const menuFrame = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.82, 0.05), M.woodDark)
+    menuFrame.position.set(7.2, 2.0, 2.44)
+    menuFrame.castShadow = true
+    scene.add(menuFrame)
+    const menu = new THREE.Mesh(new THREE.PlaneGeometry(0.52, 0.72), M.menu)
+    menu.position.set(7.2, 2.0, 2.415)
+    menu.rotation.y = Math.PI
+    scene.add(menu)
+
+    // warm string lights along the awning front
+    const wirePoints = []
+    for (let i = 0; i <= 10; i++) {
+      const t = i / 10
+      const x = 7.4 + t * 5.0
+      const y = 2.55 - Math.sin(t * Math.PI) * 0.18
+      wirePoints.push(new THREE.Vector3(x, y, 0.3))
+      if (i > 0 && i < 10) {
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.045, 8, 6), M.bulb)
+        bulb.position.set(x, y - 0.05, 0.3)
+        scene.add(bulb)
+      }
+    }
+    const wireCurve = new THREE.CatmullRomCurve3(wirePoints)
+    const wire = new THREE.Mesh(new THREE.TubeGeometry(wireCurve, 24, 0.008, 4, false), M.cable)
+    scene.add(wire)
+  }
+
   // ---------- ground: cobblestone street + flagstone plaza/alleys/terrace ----------
 
   function createGround() {
@@ -991,6 +1488,32 @@ export function useCycladesScene(containerRef) {
     stones.instanceMatrix.needsUpdate = true
     if (stones.instanceColor) stones.instanceColor.needsUpdate = true
     scene.add(stones)
+
+    // worn dirt patches + weeds in the joints
+    for (const [x, z, s] of [[-1.2, -8.0, 1.6], [1.5, 3.8, 1.2], [-1.8, 12.5, 1.4], [1.2, 20.5, 1.8], [-0.6, 29.0, 1.3]]) {
+      const patch = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), M.dirt)
+      patch.rotation.x = -Math.PI / 2
+      patch.rotation.z = Math.random() * Math.PI
+      patch.scale.set(s, s * (0.6 + Math.random() * 0.5), 1)
+      patch.position.set(x, 0.006, z)
+      patch.renderOrder = 1
+      scene.add(patch)
+    }
+    for (let i = 0; i < 18; i++) {
+      const z = ST_ZMIN + 2 + Math.random() * (ST_ZMAX - ST_ZMIN - 4)
+      const side = Math.random() < 0.5 ? -1 : 1
+      const x = side * (SIDE - 0.1 - Math.random() * 0.2)
+      const weed = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.22), M.weed)
+      weed.position.set(x, 0.11, z)
+      weed.rotation.y = Math.random() * Math.PI
+      scene.add(weed)
+    }
+    for (const [x, z] of [[-6.3, -3.2], [1.0, -6.5], [5.0, -2.2], [-4.6, 6.1], [-6.8, 5.9], [10.5, -7.2]]) {
+      const weed = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), M.weed)
+      weed.position.set(x, 0.1, z)
+      weed.rotation.y = Math.random() * Math.PI
+      scene.add(weed)
+    }
   }
 
   // ---------- sea: the village sits on a headland — cliff north + east, open water beyond ----------
@@ -1241,6 +1764,7 @@ export function useCycladesScene(containerRef) {
       bush.position.set(sx, 0.6, 34.35)
       bush.castShadow = true
       scene.add(bush)
+      addContactShadow(sx, 34.35, 0.8, 0.8)
     }
     const churchLamp = new THREE.Mesh(
       new THREE.BoxGeometry(0.16, 0.22, 0.16),
@@ -1269,6 +1793,72 @@ export function useCycladesScene(containerRef) {
     parapet(11.4, 0.35, -1.7, -19.55)  // east run across the overlook
     parapet(0.35, 10.5, 13.25, -2.75) // terrace: along the east cliff
     parapet(5.8, 0.35, 10.3, -8.05)  // terrace north return
+
+    // base grime on the street-facing facades
+    addWallBaseGrime(-2.685, -18.0, 4.0, Math.PI / 2)
+    addWallBaseGrime(-2.685, -14.25, 3.5, Math.PI / 2)
+    addWallBaseGrime(-2.685, 3.15, 3.3, Math.PI / 2)
+    addWallBaseGrime(-2.685, 10.4, 5.2, Math.PI / 2)
+    addWallBaseGrime(-2.685, 16.0, 6.0, Math.PI / 2)
+    addWallBaseGrime(-2.685, 22.0, 6.0, Math.PI / 2)
+    addWallBaseGrime(-2.685, 27.25, 4.5, Math.PI / 2)
+    addWallBaseGrime(-2.685, 32.0, 5.0, Math.PI / 2)
+    addWallBaseGrime(2.685, -11.35, 16.3, -Math.PI / 2)
+    addWallBaseGrime(2.685, 2.6, 6.8, -Math.PI / 2)
+    addWallBaseGrime(2.685, 9.0, 6.0, -Math.PI / 2)
+    addWallBaseGrime(2.685, 15.0, 6.0, -Math.PI / 2)
+    addWallBaseGrime(2.685, 21.0, 6.0, -Math.PI / 2)
+    addWallBaseGrime(2.685, 26.5, 5.0, -Math.PI / 2)
+    addWallBaseGrime(2.685, 31.75, 5.5, -Math.PI / 2)
+    addWallBaseGrime(-6.485, -1.575, 6.15, Math.PI / 2)
+    addWallBaseGrime(0, 34.485, 6.4, Math.PI)
+    addWallBaseGrime(-11.185, -14.25, 11.5, Math.PI / 2)
+
+    // weathering decals high on the facades (stains, salt streaks, cracks)
+    addWeatheringDecal(-2.68, -17.0, 1.6, 1.8, Math.PI / 2, 6.2)
+    addWeatheringDecal(-2.68, -11.0, 1.4, 1.6, Math.PI / 2, 5.8)
+    addWeatheringDecal(-2.68, 5.0, 1.6, 1.8, Math.PI / 2, 6.0)
+    addWeatheringDecal(-2.68, 13.0, 1.4, 1.6, Math.PI / 2, 6.4)
+    addWeatheringDecal(-2.68, 23.0, 1.6, 1.8, Math.PI / 2, 5.6)
+    addWeatheringDecal(-2.68, 30.0, 1.4, 1.6, Math.PI / 2, 6.2)
+    addWeatheringDecal(2.68, -14.0, 1.6, 1.8, -Math.PI / 2, 6.0)
+    addWeatheringDecal(2.68, -4.0, 1.4, 1.6, -Math.PI / 2, 5.4)
+    addWeatheringDecal(2.68, 10.0, 1.6, 1.8, -Math.PI / 2, 6.2)
+    addWeatheringDecal(2.68, 17.0, 1.4, 1.6, -Math.PI / 2, 5.8)
+    addWeatheringDecal(2.68, 28.0, 1.6, 1.8, -Math.PI / 2, 6.4)
+    addWeatheringDecal(-6.48, -3.0, 1.4, 1.6, Math.PI / 2, 5.0)
+    addWeatheringDecal(1.5, 34.48, 1.4, 1.8, Math.PI, 6.5)
+
+    // downspouts at the building corners
+    addDownspout(-2.66, -19.6, 7.4, 1)
+    addDownspout(-2.66, 1.3, 7.0, 1)
+    addDownspout(-2.66, 13.2, 8.2, 1)
+    addDownspout(-2.66, 29.4, 9.8, 1)
+    addDownspout(2.66, -3.4, 8.4, -1)
+    addDownspout(2.66, 6.2, 6.6, -1)
+    addDownspout(2.66, 18.2, 7.2, -1)
+    addDownspout(2.66, 29.2, 9.4, -1)
+    addDownspout(-6.46, 1.4, 9.0, 1)
+    addDownspout(-11.16, -8.7, 7.0, 1)
+
+    // cables: a couple across the street + runs along the walls
+    addCable([new THREE.Vector3(-2.7, 4.6, 12.0), new THREE.Vector3(0, 4.1, 12.1), new THREE.Vector3(2.7, 4.4, 12.0)])
+    addCable([new THREE.Vector3(-2.7, 4.3, 21.5), new THREE.Vector3(0, 3.9, 21.6), new THREE.Vector3(2.7, 4.2, 21.5)])
+    addCable([
+      new THREE.Vector3(-2.68, 3.4, 2.0), new THREE.Vector3(-2.68, 3.3, 8.0),
+      new THREE.Vector3(-2.68, 3.5, 14.0), new THREE.Vector3(-2.68, 3.4, 20.0),
+      new THREE.Vector3(-2.68, 3.6, 27.0)
+    ])
+    addCable([
+      new THREE.Vector3(2.68, 3.6, -2.0), new THREE.Vector3(2.68, 3.5, 4.0),
+      new THREE.Vector3(2.68, 3.7, 10.0), new THREE.Vector3(2.68, 3.6, 16.0),
+      new THREE.Vector3(2.68, 3.8, 23.0)
+    ])
+    for (const [x, y, z] of [[-2.66, 3.4, 8.0], [2.66, 3.6, 16.0]]) {
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.18, 0.08), M.iron)
+      box.position.set(x, y, z)
+      scene.add(box)
+    }
   }
 
   // ---------- shore path: alley dressing + cliff stair trench down to the cove ----------
@@ -1276,23 +1866,24 @@ export function useCycladesScene(containerRef) {
   function createShorePath() {
     // door + windows dressing the shore alley walls
     // west wall (block face x = -11.2, faces +x)
-    addDoorAt(-11.18, 1.1, -10.0, Math.PI / 2, M.wood)
+    addDoorAt(-11.18, 1.1, -10.0, Math.PI / 2, M.wood, { number: 1 })
     addWindowAt(-11.18, 3.6, -13.5, Math.PI / 2, { planter: true })
     addWindowAt(-11.18, 3.2, -17.0, Math.PI / 2, { woodShutter: true })
     // north-leg east wall (block face x = -7.4, faces -x)
     addWindowAt(-7.42, 3.2, -17.5, -Math.PI / 2, {})
-    addDoorAt(-7.42, 1.08, -15.5, -Math.PI / 2, M.woodDark)
+    addDoorAt(-7.42, 1.08, -15.5, -Math.PI / 2, M.woodDark, { number: 5 })
     // upper-leg south wall (block face z = -8.5, faces +z)
     addWindowAt(-4.5, 3.2, -8.48, 0, { planter: true })
     // upper-leg north wall (block face z = -12.5, faces -z)
     addWindowAt(-4.8, 4.4, -12.52, Math.PI, {})
-    addDoorAt(-6.2, 1.1, -12.52, Math.PI, M.woodDark)
+    addDoorAt(-6.2, 1.1, -12.52, Math.PI, M.woodDark, { number: 6 })
 
     // lantern post at the L junction + votive lamp on the west wall
     const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 2.3, 8), M.woodDark)
     post.position.set(-11.0, 1.15, -9.1)
     post.castShadow = true
     scene.add(post)
+    addContactShadow(-11.0, -9.1, 0.7, 0.7)
     const lantern = new THREE.Mesh(
       new THREE.BoxGeometry(0.26, 0.32, 0.26),
       new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.3 })
@@ -1415,6 +2006,7 @@ export function useCycladesScene(containerRef) {
       rock.rotation.set(Math.random(), Math.random() * Math.PI, Math.random())
       rock.castShadow = true
       scene.add(rock)
+      addContactShadow(x, z, s * 2.2, s * 2.2, BEACH_Y + 0.012)
     }
 
     // pulled-up rowboat resting on the sand
@@ -1438,6 +2030,7 @@ export function useCycladesScene(containerRef) {
     boat.rotation.y = 0.5
     boat.rotation.z = 0.05
     scene.add(boat)
+    addContactShadow(-9.5, -36, 3.4, 1.8, BEACH_Y + 0.012)
 
     // driftwood
     const dw1 = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 2.0, 7), M.driftwood)
@@ -1445,16 +2038,19 @@ export function useCycladesScene(containerRef) {
     dw1.position.set(-4.5, BEACH_Y + 0.08, -32.5)
     dw1.castShadow = true
     scene.add(dw1)
+    addContactShadow(-4.5, -32.5, 2.2, 0.5, BEACH_Y + 0.012)
     const dw2 = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 1.4, 7), M.driftwood)
     dw2.rotation.set(0, -0.7, Math.PI / 2)
     dw2.position.set(-13.5, BEACH_Y + 0.07, -30.8)
     dw2.castShadow = true
     scene.add(dw2)
+    addContactShadow(-13.5, -30.8, 1.6, 0.4, BEACH_Y + 0.012)
     const dw3 = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.12, 0.18), M.driftwood)
     dw3.rotation.y = 1.2
     dw3.position.set(-17, BEACH_Y + 0.07, -34)
     dw3.castShadow = true
     scene.add(dw3)
+    addContactShadow(-17, -34, 2.0, 0.5, BEACH_Y + 0.012)
   }
 
   // ---------- bell tower at the plaza's northwest corner ----------
@@ -1560,6 +2156,8 @@ export function useCycladesScene(containerRef) {
     cap.position.set(0, 4.67, 3.0)
     cap.castShadow = true
     scene.add(cap)
+    addContactShadow(-2.3, 3.0, 1.2, 1.0)
+    addContactShadow(2.3, 3.0, 1.2, 1.0)
   }
 
   // ---------- windows + doors dressing the walkway-facing walls ----------
@@ -1578,8 +2176,8 @@ export function useCycladesScene(containerRef) {
     const recess = new THREE.Mesh(new THREE.BoxGeometry(0.94, 1.3, 0.1), new THREE.MeshStandardMaterial({ color: 0x1e2430, roughness: 0.9 }))
     recess.position.z = 0.05
     g.add(recess)
-    // open shutters
-    const shutMat = opt.woodShutter ? M.wood : M.shutter
+    // open shutters with horizontal slats
+    const shutMat = opt.woodShutter ? M.woodShutter : M.shutter
     for (const side of [-1, 1]) {
       const sh = new THREE.Mesh(new THREE.BoxGeometry(0.46, 1.28, 0.05), shutMat)
       sh.position.set(side * 0.72, 0, 0.12)
@@ -1587,10 +2185,19 @@ export function useCycladesScene(containerRef) {
       sh.castShadow = true
       g.add(sh)
     }
-    // lintel bar
-    const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.1, 0.12), M.white)
-    lintel.position.set(0, 0.82, 0.1)
+    // stone sill + lintel
+    const sill = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.09, 0.2), M.white)
+    sill.position.set(0, -0.8, 0.1)
+    sill.castShadow = true
+    g.add(sill)
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.12, 0.16), M.white)
+    lintel.position.set(0, 0.84, 0.08)
+    lintel.castShadow = true
     g.add(lintel)
+    // dark glass with a faint sky reflection
+    const glass = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 1.26), M.windowGlass)
+    glass.position.z = 0.105
+    g.add(glass)
     if (opt.planter) {
       const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.22, 0.26, 10), M.terra)
       pot.position.set(0, -0.92, 0.18)
@@ -1602,23 +2209,54 @@ export function useCycladesScene(containerRef) {
         leaf.rotation.set(Math.random() * 0.8 - 0.4, Math.random() * Math.PI, Math.random() * 0.6 - 0.3)
         g.add(leaf)
       }
+      for (let i = 0; i < 3; i++) {
+        const f = new THREE.Mesh(new THREE.SphereGeometry(0.035, 6, 5), M.geranium)
+        f.position.set((Math.random() - 0.5) * 0.34, -0.62 + Math.random() * 0.1, 0.16 + (Math.random() - 0.5) * 0.16)
+        g.add(f)
+      }
     }
     scene.add(g)
   }
 
-  function addDoorAt(px, py, pz, ry, mat = M.woodDark) {
+  function addDoorAt(px, py, pz, ry, mat = M.woodDark, opt = {}) {
     const g = new THREE.Group()
     g.position.set(px, py, pz)
     g.rotation.y = ry
     const frame = new THREE.Mesh(new THREE.BoxGeometry(1.42, 2.34, 0.1), M.white)
     g.add(frame)
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(1.54, 0.12, 0.18), M.white)
+    lintel.position.set(0, 1.2, 0.04)
+    lintel.castShadow = true
+    g.add(lintel)
     const leaf = new THREE.Mesh(new THREE.BoxGeometry(1.14, 2.14, 0.09), mat)
     leaf.position.z = 0.04
     leaf.castShadow = true
     g.add(leaf)
+    const threshold = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.08, 0.28), M.white)
+    threshold.position.set(0, -1.06, 0.06)
+    threshold.castShadow = true
+    g.add(threshold)
+    for (const y of [-0.62, 0.62]) {
+      const hinge = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.2, 0.02), M.iron)
+      hinge.position.set(-0.52, y, 0.095)
+      g.add(hinge)
+    }
+    const slot = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.04, 0.02), M.iron)
+    slot.position.set(0.12, 0.22, 0.095)
+    g.add(slot)
     const knob = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.4, metalness: 0.6 }))
     knob.position.set(0.42, 0, 0.1)
     g.add(knob)
+    if (opt.number) {
+      const numTex = toTex(makeHouseNumberCanvas(opt.number))
+      texAssets.push(numTex)
+      const plaque = new THREE.Mesh(new THREE.PlaneGeometry(0.18, 0.18), new THREE.MeshBasicMaterial({ map: numTex }))
+      plaque.position.set(0.86, 0.72, 0.07)
+      g.add(plaque)
+      const back = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.21, 0.02), M.white)
+      back.position.set(0.86, 0.72, 0.05)
+      g.add(back)
+    }
     scene.add(g)
   }
 
@@ -1635,9 +2273,9 @@ export function useCycladesScene(containerRef) {
     addWindowAt(-6.52, 3.6, -4.6, Math.PI / 2, { planter: true })
     addWindowAt(-6.52, 5.9, 0.4, Math.PI / 2, {})
     addWindowAt(-6.52, 4.3, -6.4, Math.PI / 2, { planter: true })
-    addDoorAt(-6.52, 1.1, -1.6, Math.PI / 2, M.wood)
+    addDoorAt(-6.52, 1.1, -1.6, Math.PI / 2, M.wood, { number: 2 })
     // left alley dead end: blue door + window above
-    addDoorAt(-7.0 + 0.02, 1.12, 6.3, Math.PI / 2, M.blue)
+    addDoorAt(-7.0 + 0.02, 1.12, 6.3, Math.PI / 2, M.blue, { number: 4 })
     addWindowAt(-7.02, 3.9, 6.3, Math.PI / 2, { woodShutter: true })
 
     // right column faces (-x), street side
@@ -1649,7 +2287,7 @@ export function useCycladesScene(containerRef) {
       addWindowAt(2.72, y, z, -Math.PI / 2, opt)
     }
     // right alley: wood door on the south wall face + window on the north wall
-    addDoorAt(4.4, 1.08, -0.8 - 0.02, Math.PI, M.wood)
+    addDoorAt(4.4, 1.08, -0.8 - 0.02, Math.PI, M.wood, { number: 8 })
     addWindowAt(5.8, 2.7, -3.2 + 0.02, 0, { planter: true })
 
     // sea terrace framing walls
@@ -1658,7 +2296,7 @@ export function useCycladesScene(containerRef) {
     addWindowAt(9.2, 2.9, 2.5 - 0.02, Math.PI, { planter: true })
     addWindowAt(11.5, 3.5, 2.5 - 0.02, Math.PI, {})
     // terrace taverna door
-    addDoorAt(8.2, 1.1, 2.5 - 0.02, Math.PI, M.woodDark)
+    addDoorAt(8.2, 1.1, 2.5 - 0.02, Math.PI, M.woodDark, { number: 3 })
   }
 
   // ---------- bougainvillea: trunk + instanced bract/leaf cards with GPU sway ----------
@@ -1689,6 +2327,7 @@ export function useCycladesScene(containerRef) {
     pot.position.y = 0.25 * scale
     pot.castShadow = true
     g.add(pot)
+    addContactShadow(bx, bz, 1.1 * scale, 1.1 * scale)
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b5744, roughness: 0.95 })
     const pts = [
       new THREE.Vector3(0, 0.2, 0),
@@ -1824,6 +2463,7 @@ export function useCycladesScene(containerRef) {
       bench.add(leg)
     }
     scene.add(bench)
+    addContactShadow(12.35, -2.75, 2.2, 1.2)
 
     // terrace lantern post
     const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 2.5, 8), M.woodDark)
@@ -1840,6 +2480,7 @@ export function useCycladesScene(containerRef) {
     capT.position.set(12.55, 2.86, 1.6)
     capT.rotation.y = Math.PI / 4
     scene.add(capT)
+    addContactShadow(12.55, 1.6, 0.7, 0.7)
 
     // votive oil lamp + shelf on the right alley wall (with flickering flame)
     const lampMat = new THREE.MeshStandardMaterial({ color: 0xb8863f, roughness: 0.5, metalness: 0.3 })
@@ -1888,6 +2529,7 @@ export function useCycladesScene(containerRef) {
       ball.position.set(x, 1.0 * s, z)
       ball.castShadow = true
       scene.add(ball)
+      addContactShadow(x, z, 0.9 * s, 0.9 * s)
     }
 
     // amphora at the left alley entrance
@@ -1898,6 +2540,18 @@ export function useCycladesScene(containerRef) {
     amphora.position.set(-3.2, 0, 5.3)
     amphora.castShadow = true
     scene.add(amphora)
+    addContactShadow(-3.2, 5.3, 0.8, 0.8)
+
+    // street-side potted plants
+    addPottedPlant(-2.45, 12.0, 1.0)
+    addPottedPlant(2.45, 17.0, 0.9)
+    addPottedPlant(-2.45, 23.5, 1.1)
+    addPottedPlant(2.45, 27.0, 0.85)
+    addPottedPlant(-5.9, -1.8, 1.0)
+    addPottedPlant(1.9, -6.4, 0.9)
+    addPottedPlant(-6.2, 5.9, 0.9)
+    addPottedPlant(7.0, -1.2, 0.9)
+    addPottedPlant(12.8, 0.2, 0.8)
   }
 
   // ---------- fauna: gulls circling overhead (shared model from models/gull.js) ----------
@@ -1920,6 +2574,16 @@ export function useCycladesScene(containerRef) {
       scene.add(gull.group)
       gulls.push({ ...gull, cfg })
     }
+
+    // one gull perched on the terrace sea parapet
+    const PERCH_SCALE = 0.82
+    const perched = createPerchedGull(materials)
+    perched.group.scale.setScalar(PERCH_SCALE)
+    perched.group.position.set(13.2, 0.81 + 0.215 * PERCH_SCALE, -4.0)
+    perched.group.rotation.y = Math.PI / 2
+    scene.add(perched.group)
+    addContactShadow(13.2, -4.0, 0.55, 0.75, 0.812)
+    perchedGull = perched
   }
 
   function updateGullFlight(b, elapsed) {

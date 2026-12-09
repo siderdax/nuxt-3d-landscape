@@ -213,6 +213,38 @@ function makeTailGeometry() {
   return geo
 }
 
+// folded wing for a perched gull: a tapered panel lying along the back
+function makeFoldedWingGeometry(side) {
+  const positions = []
+  const uvs = []
+  const indices = []
+  const N = 6
+  for (let i = 0; i <= N; i++) {
+    const t = i / N
+    const x = 0.12 - 0.5 * t
+    const y = 0.11 - 0.04 * t
+    const zc = side * (0.07 + 0.02 * t)
+    const w = 0.09 * (1 - t) + 0.025
+    positions.push(x, y, zc - w / 2)
+    positions.push(x, y, zc + w / 2)
+    uvs.push(t, 0, t, 1)
+  }
+  for (let i = 0; i < N; i++) {
+    const a = i * 2
+    const b = a + 1
+    const c = a + 2
+    const d = a + 3
+    if (side > 0) indices.push(a, b, c, b, d, c)
+    else indices.push(a, c, b, b, c, d)
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+  geo.setIndex(indices)
+  geo.computeVertexNormals()
+  return geo
+}
+
 // ---------- materials ----------
 
 export function createGullMaterials() {
@@ -295,6 +327,7 @@ export function createGull(materials) {
   group.add(tailPivot)
 
   // folded legs trailing under the belly, feet tucked
+  const legs = []
   for (const side of [1, -1]) {
     const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.008, 0.18, 5), legMat)
     leg.rotation.z = Math.PI / 2 + 0.22
@@ -305,6 +338,7 @@ export function createGull(materials) {
     foot.scale.set(1.7, 0.35, 1)
     foot.position.set(-0.345, -0.065, side * 0.028)
     group.add(foot)
+    legs.push({ leg, foot, side })
   }
 
   // two-segment wings: arm (shoulder) + hand (wrist hinge)
@@ -344,7 +378,33 @@ export function createGull(materials) {
     wings.push({ shoulder, elbow, side })
   }
 
-  return { group, wings, tailPivot }
+  return { group, wings, tailPivot, legs }
+}
+
+// perched variant: flight wings hidden, folded wings on the back, legs down.
+// The feet sit at local y = -0.215, so place the group that far above a perch.
+export function createPerchedGull(materials) {
+  const gull = createGull(materials)
+  for (const w of gull.wings) w.shoulder.visible = false
+  for (const l of gull.legs) {
+    l.leg.rotation.set(0, 0, 0)
+    l.leg.position.set(-0.04, -0.12, l.side * 0.035)
+    l.foot.rotation.set(0, 0, 0)
+    l.foot.position.set(-0.02, -0.215, l.side * 0.035)
+    l.foot.scale.set(1.4, 0.25, 1.2)
+  }
+  for (const side of [1, -1]) {
+    const folded = new THREE.Mesh(makeFoldedWingGeometry(side), materials.wingMat)
+    folded.castShadow = true
+    gull.group.add(folded)
+  }
+  gull.tailPivot.rotation.z = 0.08
+  gull.tailPivot.scale.z = 1.0
+  return gull
+}
+
+export function updatePerchedGull(gull, elapsed) {
+  gull.tailPivot.rotation.z = 0.08 + Math.sin(elapsed * 0.9) * 0.03
 }
 
 // pose: 'auto' | 'flap' | 'glide' | 'still'
