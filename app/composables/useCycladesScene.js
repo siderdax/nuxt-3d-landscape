@@ -817,8 +817,6 @@ export function useCycladesScene(containerRef) {
       renderer.render(scene, camera)
     }
     animate()
-    // TEMP-DEBUG: expose scene for visual verification (remove before commit)
-    if (typeof window !== 'undefined') window.__cycScene = { scene, camera, gulls }
   }
 
   // ---------- FPS controller: drag-look + WASD, clamped to WALK_RECTS ----------
