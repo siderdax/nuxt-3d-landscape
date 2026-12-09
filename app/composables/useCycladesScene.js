@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { LoftGeometry } from 'three/addons/geometries/LoftGeometry.js'
 import { createNoise2D } from 'simplex-noise'
+import { createGull, createGullMaterials, updateGull } from '../models/gull'
 
 // ---------- layout constants ----------
 // FPS walkthrough: the village is designed to be walked, not looked at from one spot.
@@ -184,39 +185,6 @@ function makeLoft(sections, seg = 14) {
   })
   const g = new LoftGeometry(rings, { closed: true, capStart: true, capEnd: true })
   return g
-}
-
-// gull wing: white base, grey coverts, black primaries with feather separations
-function makeWingCanvas(S = 256) {
-  const c = document.createElement('canvas')
-  c.width = c.height = S
-  const ctx = c.getContext('2d')
-  const g = ctx.createLinearGradient(0, 0, S, 0)
-  g.addColorStop(0, '#f4f4f0')
-  g.addColorStop(0.55, '#d8dad6')
-  g.addColorStop(0.78, '#9aa0a4')
-  g.addColorStop(0.9, '#3c4044')
-  g.addColorStop(1, '#26292c')
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, S, S)
-  ctx.strokeStyle = 'rgba(255,255,255,0.5)'
-  ctx.lineWidth = 2
-  for (let i = 0; i < 10; i++) {
-    const x = S * (0.55 + i * 0.045)
-    ctx.beginPath()
-    ctx.moveTo(x, S * 0.08)
-    ctx.quadraticCurveTo(x + S * 0.05, S * 0.5, x - S * 0.02, S * 0.95)
-    ctx.stroke()
-  }
-  ctx.strokeStyle = 'rgba(0,0,0,0.18)'
-  for (let i = 0; i < 7; i++) {
-    const y = S * (0.12 + i * 0.12)
-    ctx.beginPath()
-    ctx.moveTo(0, y)
-    ctx.quadraticCurveTo(S * 0.3, y + 8, S * 0.55, y)
-    ctx.stroke()
-  }
-  return c
 }
 
 // taverna sign board: painted fish + greek lettering over dark wood
@@ -808,7 +776,7 @@ export function useCycladesScene(containerRef) {
           b.rotation.z = Math.cos(elapsed * 1.3 + i * 2.1) * 0.09
         })
       }
-      if (gulls) for (const g of gulls) updateGull(g, elapsed)
+      if (gulls) for (const g of gulls) updateGullFlight(g, elapsed)
       if (flames) for (const f of flames) f.material.emissiveIntensity = 2.2 + Math.sin(elapsed * 13 + f.userData.i) * 0.6
       if (seaMapRef) seaMapRef.offset.x += delta * 0.003
       if (foamMapRef) foamMapRef.offset.x -= delta * 0.012
@@ -1932,18 +1900,11 @@ export function useCycladesScene(containerRef) {
     scene.add(amphora)
   }
 
-  // ---------- fauna: gulls circling overhead (lofted body, canvas-textured wings) ----------
+  // ---------- fauna: gulls circling overhead (shared model from models/gull.js) ----------
 
   function createFauna() {
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xf2f1ea, roughness: 0.8 })
-    const beakMat = new THREE.MeshStandardMaterial({ color: 0xe8a13c, roughness: 0.6 })
-    const wingTex = toTex(makeWingCanvas())
-    texAssets.push(wingTex)
-    const wingMat = new THREE.MeshStandardMaterial({ map: wingTex, side: THREE.DoubleSide, roughness: 0.8 })
-    const tailMat = new THREE.MeshStandardMaterial({ color: 0x9aa0a4, roughness: 0.8 })
-    const legMat = new THREE.MeshStandardMaterial({ color: 0xd8a86a, roughness: 0.6 })
-    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.3 })
-    const headMarkMat = new THREE.MeshStandardMaterial({ color: 0x6e6e6e, roughness: 0.85 })
+    const materials = createGullMaterials()
+    texAssets.push(materials.wingTex, materials.tailTex)
 
     const CFG = [
       { cx: 0, cy: 13, cz: -8, r: 11, speed: 0.32, phase: 0 },
@@ -1953,109 +1914,26 @@ export function useCycladesScene(containerRef) {
     ]
     gulls = []
     for (const cfg of CFG) {
-      const g = new THREE.Group()
-      // single loft running tail -> torso -> neck -> head (no caps mid-body)
-      const body = new THREE.Mesh(makeLoft([
-        { x: -0.34, cy: 0.005, cz: 0, ry: 0.03, rz: 0.045 },   // tail root
-        { x: -0.2, cy: 0.008, cz: 0, ry: 0.075, rz: 0.1 },     // torso swell
-        { x: 0.02, cy: 0.012, cz: 0, ry: 0.082, rz: 0.1 },     // wing roots
-        { x: 0.2, cy: 0.02, cz: 0, ry: 0.062, rz: 0.07 },      // chest
-        { x: 0.33, cy: 0.045, cz: 0, ry: 0.045, rz: 0.045 },   // neck base (starts rising)
-        { x: 0.42, cy: 0.095, cz: 0, ry: 0.036, rz: 0.032 },   // neck
-        { x: 0.49, cy: 0.135, cz: 0, ry: 0.042, rz: 0.036 },   // head
-        { x: 0.565, cy: 0.14, cz: 0, ry: 0.032, rz: 0.026 },   // crown
-        { x: 0.62, cy: 0.138, cz: 0, ry: 0.018, rz: 0.014 }    // face
-      ], 12), bodyMat)
-      body.castShadow = true
-      g.add(body)
-      // yellow beak with a red spot on the lower mandible (herring gull)
-      const beak = new THREE.Mesh(new THREE.ConeGeometry(0.022, 0.11, 8), beakMat)
-      beak.rotation.z = -Math.PI / 2
-      beak.position.set(0.72, 0.135, 0)
-      g.add(beak)
-      const spot = new THREE.Mesh(new THREE.SphereGeometry(0.011, 6, 5), new THREE.MeshStandardMaterial({ color: 0xc23a2e, roughness: 0.5 }))
-      spot.position.set(0.685, 0.126, 0)
-      g.add(spot)
-      // dark eye patches (gull mask markings)
-      for (const side of [1, -1]) {
-        const eye = new THREE.Mesh(new THREE.SphereGeometry(0.016, 8, 6), eyeMat)
-        eye.position.set(0.56, 0.152, side * 0.031)
-        g.add(eye)
-        // grey nape shawl across the back of the head
-        const nape = new THREE.Mesh(new THREE.SphereGeometry(0.045, 8, 6), headMarkMat)
-        nape.scale.set(0.55, 0.7, 1.15)
-        nape.position.set(0.485, 0.128, 0)
-        g.add(nape)
-      }
-      // forked grey tail, angled slightly up — pivots at its root
-      const tailPivot = new THREE.Group()
-      tailPivot.position.set(-0.3, 0.006, 0)
-      const tail = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.014, 0.13), tailMat)
-      tail.position.x = -0.11
-      tail.castShadow = true
-      tailPivot.add(tail)
-      g.add(tailPivot)
-      // folded legs trailing under the tail (thin cylinders, tucked)
-      for (const side of [1, -1]) {
-        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.01, 0.16, 5), legMat)
-        leg.rotation.x = Math.PI / 2 - 0.35
-        leg.position.set(-0.26, -0.055, side * 0.035)
-        g.add(leg)
-        const foot = new THREE.Mesh(new THREE.ConeGeometry(0.018, 0.05, 5), legMat)
-        foot.rotation.x = Math.PI / 2 - 0.35
-        foot.position.set(-0.33, -0.075, side * 0.035)
-        g.add(foot)
-      }
-      // two-segment wings: inner arm (elbow hinge) + outer hand (wrist hinge)
-      const wings = []
-      for (const side of [1, -1]) {
-        const shoulder = new THREE.Group()
-        shoulder.position.set(0.03, 0.03, side * 0.09)
-        const inner = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.3), wingMat)
-        inner.rotation.x = -Math.PI / 2
-        inner.position.z = side * 0.17
-        inner.castShadow = true
-        shoulder.add(inner)
-        const elbow = new THREE.Group()
-        elbow.position.z = side * 0.34
-        const outer = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.22), wingMat)
-        outer.rotation.x = -Math.PI / 2
-        outer.position.z = side * 0.23
-        outer.castShadow = true
-        elbow.add(outer)
-        shoulder.add(elbow)
-        g.add(shoulder)
-        wings.push({ shoulder, elbow, side })
-      }
-      scene.add(g)
-      gulls.push({ g, wings, tailPivot, cfg })
+      const gull = createGull(materials)
+      // keep the apparent size of the old 1.6-unit wingspan in the village
+      gull.group.scale.setScalar(0.82)
+      scene.add(gull.group)
+      gulls.push({ ...gull, cfg })
     }
   }
 
-  function updateGull(b, elapsed) {
-    const { g, wings, tailPivot, cfg } = b
+  function updateGullFlight(b, elapsed) {
+    const { group, cfg } = b
     const a = elapsed * cfg.speed + cfg.phase
-    g.position.set(cfg.cx + Math.cos(a) * cfg.r, cfg.cy + Math.sin(elapsed * 0.7 + cfg.phase) * 0.9, cfg.cz + Math.sin(a) * cfg.r)
+    group.position.set(
+      cfg.cx + Math.cos(a) * cfg.r,
+      cfg.cy + Math.sin(elapsed * 0.7 + cfg.phase) * 0.9,
+      cfg.cz + Math.sin(a) * cfg.r
+    )
     // model faces +x; heading is the circle tangent (-sin a, cos a)
-    g.rotation.y = Math.atan2(-Math.cos(a), -Math.sin(a))
-    g.rotation.z = -0.32
-    // flap intermittently, glide between bursts; wrist hinge lags the shoulder like real wingtips
-    const flapping = Math.sin(elapsed * 0.23 + cfg.phase * 1.7) > -0.15
-    if (flapping) {
-      const flap = Math.sin(elapsed * 6.5 + cfg.phase * 3)
-      for (const w of wings) {
-        w.shoulder.rotation.x = flap * 0.5
-        w.elbow.rotation.x = Math.sin(elapsed * 6.5 + cfg.phase * 3 - 0.6) * 0.35
-      }
-      tailPivot.rotation.z = 0.1
-    } else {
-      // glide: wings flat with slight dihedral, tail fanned
-      for (const w of wings) {
-        w.shoulder.rotation.x = 0.08
-        w.elbow.rotation.x = w.side * 0.06
-      }
-      tailPivot.rotation.z = -0.12
-    }
+    group.rotation.y = Math.atan2(-Math.cos(a), -Math.sin(a))
+    group.rotation.z = -0.32
+    updateGull(b, elapsed, 'auto', cfg.phase)
   }
 
   function dispose() {
