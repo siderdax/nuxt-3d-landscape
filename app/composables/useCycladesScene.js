@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { Reflector } from 'three/addons/objects/Reflector.js'
 import { createNoise2D } from 'simplex-noise'
 import { createGull, createGullMaterials, createPerchedGull, updateGull, updatePerchedGull } from '../models/gull'
 
@@ -866,6 +867,7 @@ export function useCycladesScene(containerRef) {
   let laundryGroups = null
   let flames = null
   let seaMapRef = null
+  let seaReflector = null
   let foamMapRef = null
   let sunPathMats = []
   let windmill = null
@@ -1681,7 +1683,23 @@ export function useCycladesScene(containerRef) {
     cliffE.receiveShadow = true
     scene.add(cliffE)
 
-    // sea surface: tileable fBm water, fogged into the horizon haze
+    // planar mirror just under the sea surface: reflects the sunset sky, sun path, cliffs,
+    // windmill islet, caique and headlands
+    const seaMirror = new Reflector(new THREE.PlaneGeometry(400, 320), {
+      clipBias: 0.003,
+      textureWidth: 1024,
+      textureHeight: 1024,
+      color: 0x8f8cc0 // cool violet tint keeps dusk reflections deep instead of milky
+    })
+    seaMirror.rotation.x = -Math.PI / 2
+    seaMirror.position.set(30, SEA_Y - 0.07, -100)
+    scene.add(seaMirror)
+    seaReflector = seaMirror
+    camera.layers.enable(1)
+    seaMirror.getReflectionCamera(camera).layers.set(0)
+
+    // sea surface: tileable fBm water, translucent so the mirror beneath shows through,
+    // fogged into the horizon haze
     const seaTex = toTex(makeSeaCanvas())
     seaTex.wrapS = seaTex.wrapT = THREE.MirroredRepeatWrapping
     seaTex.repeat.set(40, 25)
@@ -1689,10 +1707,14 @@ export function useCycladesScene(containerRef) {
     texAssets.push(seaTex)
     const sea = new THREE.Mesh(
       new THREE.PlaneGeometry(1600, 1000),
-      new THREE.MeshStandardMaterial({ map: seaTex, roughness: 0.25, metalness: 0.05 })
+      new THREE.MeshStandardMaterial({
+        map: seaTex, roughness: 0.25, metalness: 0.05,
+        transparent: true, opacity: 0.66, depthWrite: false
+      })
     )
     sea.rotation.x = -Math.PI / 2
-    sea.position.set(100, -8, -150)
+    sea.position.set(100, SEA_Y, -150)
+    sea.layers.set(1) // water overlay only on the main camera, never in the mirror pass
     scene.add(sea)
 
     // waterline foam: band climbing each cliff face + slick on the water at its foot
@@ -1711,10 +1733,12 @@ export function useCycladesScene(containerRef) {
     const foamFloorNW = new THREE.Mesh(new THREE.PlaneGeometry(29.6, 1.0), foamMat)
     foamFloorNW.rotation.x = -Math.PI / 2
     foamFloorNW.position.set(-26.5, -7.985, CLIFF_Z - 1.4)
+    foamFloorNW.layers.set(1) // flat water decal: main camera only, not mirrored
     scene.add(foamFloorNW)
     const foamFloorNE = new THREE.Mesh(new THREE.PlaneGeometry(21.6, 1.0), foamMat)
     foamFloorNE.rotation.x = -Math.PI / 2
     foamFloorNE.position.set(3.9, -7.985, CLIFF_Z - 1.4)
+    foamFloorNE.layers.set(1)
     scene.add(foamFloorNE)
     const foamWallE = new THREE.Mesh(new THREE.PlaneGeometry(92, 1.6), foamMat)
     foamWallE.rotation.y = -Math.PI / 2
@@ -1723,6 +1747,7 @@ export function useCycladesScene(containerRef) {
     const foamFloorE = new THREE.Mesh(new THREE.PlaneGeometry(1.0, 92), foamMat)
     foamFloorE.rotation.x = -Math.PI / 2
     foamFloorE.position.set(CLIFF_X + 1.4, -7.985, 26)
+    foamFloorE.layers.set(1)
     scene.add(foamFloorE)
 
     // distant headlands: flat silhouette cards standing in the haze (view-corridor facing)
@@ -2119,6 +2144,7 @@ export function useCycladesScene(containerRef) {
     const foamLine = new THREE.Mesh(new THREE.PlaneGeometry(29, 1.1), foamMat)
     foamLine.rotation.x = -Math.PI / 2
     foamLine.position.set(-12, BEACH_Y - 0.2, -38.9)
+    foamLine.layers.set(1) // flat waterline decal: main camera only, not mirrored
     scene.add(foamLine)
 
     // rock outcrops closing the cove's east and west ends
@@ -2742,6 +2768,7 @@ export function useCycladesScene(containerRef) {
       mesh.position.set(dirXZ.x * d.dist, d.y, dirXZ.y * d.dist)
       mesh.rotation.y = yaw
       mesh.renderOrder = 2
+      mesh.layers.set(1) // additive water decal: main camera only, not mirrored
       scene.add(mesh)
       sunPathMats.push({ mat, base: d.opacity, phase: d.dist * 0.02 })
     }
@@ -3352,6 +3379,8 @@ export function useCycladesScene(containerRef) {
     spotOnRef = null
     dispose.onCleanup?.()
     if (!scene) return
+    seaReflector?.dispose()
+    seaReflector = null
     scene.traverse((obj) => {
       if (obj.geometry) obj.geometry.dispose()
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
