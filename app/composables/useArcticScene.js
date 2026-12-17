@@ -1,47 +1,83 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { useCameraMove } from './useCameraMove'
 
 const WATER_Y = -1.4
 const SAFE_H = -0.35
-// lagoon ellipse
-const LG_RX = 42
-const LG_RZ = 68
+// winding fjord channel: far glacier wall near z=-44, open lead winding toward z=94
+const FJORD_MIN_Z = -46
+const FJORD_MAX_Z = 94
+const GLACIER_Z = -43.4
+const MOON_DIR = new THREE.Vector3(-0.28, 0.3, -0.91).normalize()
+
+function sstepJS(a, b, x) {
+  const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1)
+  return t * t * (3 - 2 * t)
+}
 
 // ---------- terrain ----------
 
+function fjordCenterX(z) {
+  return Math.sin(z * 0.04) * 6 + Math.sin(z * 0.09 + 0.4) * 2.2
+}
+
+function fjordHalfWidth(z) {
+  const widen = 1 + sstepJS(18, 90, z) * 0.32
+  const base = 12.6 + Math.sin(z * 0.06 + 0.8) * 2.2 + Math.sin(z * 0.17 - 0.4) * 1.1
+  return Math.max(8.5, base * widen)
+}
+
+// width of the ice-free lead running down the middle of the fjord
+function leadHalfWidth(z) {
+  const df = sstepJS(12, 82, z) * 1.5
+  return 2.5 + Math.max(0, Math.sin(z * 0.075 + 0.9)) * 1.7 + df
+}
+
 function terrainBase(x, z) {
-  const n =
-    Math.sin(x * 0.045 + 1.3) * Math.cos(z * 0.038 - 0.7) * 0.5 +
-    Math.sin(x * 0.11 + z * 0.07) * 0.27 +
-    Math.cos(x * 0.23 - z * 0.17) * 0.13 +
-    Math.sin(x * 0.47 + 2.1 + z * 0.31) * 0.1
-  return n * 9 + 4.5 // ~ -4.5 .. 13.5
+  let h = 3.0 +
+    Math.sin(x * 0.05 + 1.2) * Math.cos(z * 0.044 - 0.6) * 2.3 +
+    Math.sin(x * 0.12 + z * 0.085) * 1.15 +
+    Math.cos(x * 0.26 - z * 0.19) * 0.55
+  const dx = x - fjordCenterX(z)
+  const dist = Math.abs(dx)
+  const mountain = sstepJS(22, 78, dist)
+  h += mountain * (
+    10.5 +
+    5.0 * Math.sin(z * 0.05 + dx * 0.018) * Math.cos(x * 0.032) +
+    3.0 * Math.sin(z * 0.11 - dx * 0.01)
+  )
+  return h
 }
 
 function basinFactor(x, z) {
-  const e = (x / LG_RX) * (x / LG_RX) + (z / LG_RZ) * (z / LG_RZ)
-  return 1 - THREE.MathUtils.smoothstep(e, 0.35, 1.15)
+  if (z < FJORD_MIN_Z || z > 112) return 0
+  const e = Math.abs(x - fjordCenterX(z)) / fjordHalfWidth(z)
+  const zfade = sstepJS(FJORD_MIN_Z, FJORD_MIN_Z + 2, z) * (1 - sstepJS(96, 112, z))
+  return (1 - sstepJS(0.72, 1.10, e)) * zfade
 }
 
 function getHeight(x, z) {
   let h = terrainBase(x, z)
-  const m = Math.max(Math.abs(x), Math.abs(z))
-  const rimT = THREE.MathUtils.smoothstep(m, 80, 118)
-  h += rimT * (7 + 5 * Math.sin(x * 0.07) * Math.cos(z * 0.05))
   const bf = basinFactor(x, z)
   if (bf > 0) {
-    const bed = -8.5 + 1.8 * Math.sin(x * 0.09 + 1.0) * Math.cos(z * 0.07 - 0.4)
+    const bed = -8.0 + 1.5 * Math.sin(x * 0.11 + 1.0) * Math.cos(z * 0.08 - 0.4)
     h = h * (1 - bf) + bed * bf
   }
+  // glacier headwall closing the valley behind the ice arch
+  const head = sstepJS(42, 69, -z)
+  const wallMask = 1 - sstepJS(26, 56, Math.abs(x - fjordCenterX(-44))) * 0.35
+  h += head * (17 + 6 * Math.sin(x * 0.1 + 1.0) * Math.cos(z * 0.08)) * wallMask
   return h
 }
 
-function inLagoon(x, z, margin = 0) {
-  const e = ((x - 0) / (LG_RX + margin)) * ((x - 0) / (LG_RX + margin)) +
-    ((z - 0) / (LG_RZ + margin)) * ((z - 0) / (LG_RZ + margin))
-  return e < 1
+function inFjord(x, z, margin = 0) {
+  return z > FJORD_MIN_Z - margin && z < FJORD_MAX_Z + 8 + margin &&
+    Math.abs(x - fjordCenterX(z)) < fjordHalfWidth(z) + margin
 }
 
 // Blends the natural terrain height toward a level pad height near placed
@@ -405,6 +441,199 @@ function makeWoodTexture() {
   }, 1)
 }
 
+// horizontal log courses for the trapper cabin
+function makeLogCabinTexture() {
+  return makeTileTexture(512, (ctx, s) => {
+    ctx.fillStyle = '#5b3d28'
+    ctx.fillRect(0, 0, s, s)
+    const rowH = s / 6
+    for (let row = 0; row < 6; row++) {
+      const y = row * rowH
+      const g = ctx.createLinearGradient(0, y, 0, y + rowH)
+      g.addColorStop(0, '#4b3120')
+      g.addColorStop(0.16, '#c5915c')
+      g.addColorStop(0.42, '#99693f')
+      g.addColorStop(0.78, '#6c482c')
+      g.addColorStop(1, '#352216')
+      ctx.fillStyle = g
+      ctx.fillRect(0, y + 3, s, rowH - 6)
+      ctx.fillStyle = 'rgba(20,12,7,0.65)'
+      ctx.fillRect(0, y, s, 5)
+      ctx.fillStyle = 'rgba(235,215,185,0.18)'
+      ctx.fillRect(0, y + 7, s, 3)
+      for (let i = 0; i < 34; i++) {
+        const gy = y + 10 + Math.random() * (rowH - 20)
+        ctx.strokeStyle = Math.random() > 0.5 ? 'rgba(48,29,17,0.3)' : 'rgba(224,182,128,0.2)'
+        ctx.lineWidth = 0.7 + Math.random() * 1.2
+        ctx.beginPath()
+        ctx.moveTo(0, gy)
+        for (let x = 0; x <= s; x += 24) ctx.lineTo(x, gy + Math.sin(x * 0.03 + i) * 2.2 + (Math.random() - 0.5) * 1.5)
+        ctx.stroke()
+      }
+      for (let k = 0; k < 2; k++) {
+        const kx = 30 + Math.random() * (s - 60)
+        const ky = y + rowH * (0.35 + Math.random() * 0.35)
+        ctx.strokeStyle = 'rgba(42,25,14,0.55)'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.ellipse(kx, ky, 5 + Math.random() * 5, 7 + Math.random() * 4, 0.3, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+    }
+    for (let i = 0; i < 140; i++) {
+      ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.2)' : 'rgba(190,220,245,0.16)'
+      ctx.fillRect(Math.random() * s, Math.random() * s, 1 + Math.random() * 2, 1 + Math.random() * 2)
+    }
+  }, 1)
+}
+
+// warm glowing window with mullions and curtain silhouettes
+function makeWindowGlowTexture() {
+  const w = 256, h = 192
+  const c = document.createElement('canvas')
+  c.width = w; c.height = h
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#1b1009'
+  ctx.fillRect(0, 0, w, h)
+  const g = ctx.createRadialGradient(w * 0.46, h * 0.52, 8, w * 0.5, h * 0.5, w * 0.62)
+  g.addColorStop(0, '#fff2cf')
+  g.addColorStop(0.38, '#ffd07a')
+  g.addColorStop(0.72, '#e08a32')
+  g.addColorStop(1, '#8a4616')
+  ctx.fillStyle = g
+  ctx.fillRect(14, 14, w - 28, h - 28)
+  // curtain folds
+  ctx.fillStyle = 'rgba(105,48,18,0.42)'
+  for (const sx of [0, 1]) {
+    for (let i = 0; i < 4; i++) {
+      const x = sx ? w - 26 - i * 12 : 14 + i * 12
+      ctx.fillRect(x, 14, 7, h - 28)
+    }
+    ctx.beginPath()
+    ctx.moveTo(sx ? w - 14 : 14, 14)
+    ctx.lineTo(sx ? w - 62 : 62, 14)
+    ctx.lineTo(sx ? w - 14 : 14, h - 72)
+    ctx.closePath()
+    ctx.fill()
+  }
+  // plant pot on the sill
+  ctx.fillStyle = 'rgba(56,30,14,0.75)'
+  ctx.fillRect(w * 0.58, h - 56, 34, 28)
+  ctx.beginPath()
+  ctx.ellipse(w * 0.62, h - 66, 20, 16, 0, 0, Math.PI * 2)
+  ctx.fill()
+  // dark mullions + frame
+  ctx.fillStyle = '#24140a'
+  ctx.fillRect(w / 2 - 5, 0, 10, h)
+  ctx.fillRect(0, h * 0.44 - 5, w, 10)
+  ctx.lineWidth = 22
+  ctx.strokeStyle = '#2a180d'
+  ctx.strokeRect(0, 0, w, h)
+  ctx.lineWidth = 3
+  ctx.strokeStyle = 'rgba(255,225,170,0.35)'
+  ctx.strokeRect(20, 20, w - 40, h - 40)
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
+  return tex
+}
+
+// layered blue glacier ice with white veining
+function makeGlacierTexture() {
+  return makeTileTexture(512, (ctx, s) => {
+    const g = ctx.createLinearGradient(0, 0, 0, s)
+    g.addColorStop(0, '#dff6ff')
+    g.addColorStop(0.3, '#a5ddf1')
+    g.addColorStop(0.62, '#58a9ce')
+    g.addColorStop(1, '#1f5f86')
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, s, s)
+    tileBlobs(ctx, s, 46, 16, 70, ['rgba(235,250,255,0.22)', 'rgba(15,75,120,0.22)', 'rgba(120,210,245,0.16)'])
+    for (let i = 0; i < 34; i++) {
+      const x = Math.random() * s
+      ctx.strokeStyle = Math.random() > 0.45 ? 'rgba(240,252,255,0.36)' : 'rgba(8,42,72,0.34)'
+      ctx.lineWidth = 1 + Math.random() * 3
+      ctx.beginPath()
+      ctx.moveTo(x, 0)
+      for (let y = 0; y <= s; y += 26) ctx.lineTo(x + Math.sin(y * 0.024 + i) * 14 + (Math.random() - 0.5) * 10, y)
+      ctx.stroke()
+    }
+    tileCracks(ctx, s, 16, 'rgba(232,250,255,0.45)', 0.8, 2.2, 7, 24)
+    tileCracks(ctx, s, 9, 'rgba(10,45,80,0.38)', 0.8, 2, 6, 20)
+    for (let i = 0; i < 120; i++) {
+      ctx.fillStyle = 'rgba(255,255,255,0.55)'
+      ctx.fillRect(Math.random() * s, Math.random() * s, 1 + Math.random() * 2, 1 + Math.random() * 2)
+    }
+  }, 1)
+}
+
+// glowing ice-cave interior gradient
+function makeCaveTexture() {
+  const s = 512
+  const c = document.createElement('canvas')
+  c.width = c.height = s
+  const ctx = c.getContext('2d')
+  const g = ctx.createLinearGradient(0, 0, 0, s)
+  g.addColorStop(0, '#020710')
+  g.addColorStop(0.42, '#041724')
+  g.addColorStop(0.78, '#0a3d55')
+  g.addColorStop(1, '#1a7f9d')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, s, s)
+  const glow = ctx.createRadialGradient(s * 0.5, s * 0.76, 8, s * 0.5, s * 0.76, s * 0.66)
+  glow.addColorStop(0, 'rgba(175,246,255,0.95)')
+  glow.addColorStop(0.36, 'rgba(70,190,230,0.62)')
+  glow.addColorStop(0.7, 'rgba(24,100,140,0.28)')
+  glow.addColorStop(1, 'rgba(5,30,50,0)')
+  ctx.fillStyle = glow
+  ctx.fillRect(0, 0, s, s)
+  ctx.strokeStyle = 'rgba(190,246,255,0.3)'
+  for (let i = 0; i < 46; i++) {
+    const x = Math.random() * s
+    const y0 = Math.random() * s * 0.5
+    const len = 60 + Math.random() * 180
+    ctx.lineWidth = 1 + Math.random() * 5
+    ctx.beginPath()
+    ctx.moveTo(x, y0)
+    ctx.lineTo(x + (Math.random() - 0.5) * 18, y0 + len)
+    ctx.stroke()
+  }
+  ctx.fillStyle = 'rgba(2,8,14,0.75)'
+  for (let i = 0; i < 26; i++) {
+    const x = Math.random() * s
+    const len = 24 + Math.random() * 90
+    ctx.fillRect(x, 0, 2 + Math.random() * 5, len)
+  }
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
+  return tex
+}
+
+// soft lunar ice-halo ring
+function makeHaloTexture() {
+  const s = 256
+  const c = document.createElement('canvas')
+  c.width = c.height = s
+  const ctx = c.getContext('2d')
+  const R = s / 2
+  const g = ctx.createRadialGradient(R, R, R * 0.5, R, R, R)
+  g.addColorStop(0, 'rgba(190,220,255,0)')
+  g.addColorStop(0.5, 'rgba(180,215,255,0)')
+  g.addColorStop(0.64, 'rgba(190,225,255,0.05)')
+  g.addColorStop(0.74, 'rgba(200,230,255,0.18)')
+  g.addColorStop(0.81, 'rgba(225,240,255,0.3)')
+  g.addColorStop(0.88, 'rgba(160,200,255,0.13)')
+  g.addColorStop(0.95, 'rgba(140,180,240,0.03)')
+  g.addColorStop(1, 'rgba(140,180,240,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, s, s)
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
+  return tex
+}
+
 // ---------- shaders ----------
 
 const WATER_VERT = /* glsl */ `
@@ -417,18 +646,23 @@ void main() {
   float dhx = 0.0;
   float dhz = 0.0;
   {
-    vec2 d = vec2(0.9, 0.3); float f = 0.05; float sp = 0.7; float amp = 0.22;
+    vec2 d = vec2(0.9, 0.3); float f = 0.17; float sp = 1.0; float amp = 0.16;
     float p = dot(pos.xz, d) * f + uTime * sp;
     h += amp * sin(p); dhx += amp * f * d.x * cos(p); dhz += amp * f * d.y * cos(p);
   }
   {
-    vec2 d = vec2(0.4, 0.9); float f = 0.08; float sp = 1.0; float amp = 0.14;
+    vec2 d = vec2(0.35, 0.94); float f = 0.3; float sp = 1.45; float amp = 0.085;
     float p = dot(pos.xz, d) * f - uTime * sp;
     h += amp * sin(p); dhx += amp * f * d.x * cos(p); dhz += amp * f * d.y * cos(p);
   }
   {
-    vec2 d = vec2(0.7, -0.7); float f = 0.16; float sp = 1.5; float amp = 0.05;
+    vec2 d = vec2(0.75, -0.66); float f = 0.56; float sp = 2.0; float amp = 0.04;
     float p = dot(pos.xz, d) * f + uTime * sp;
+    h += amp * sin(p); dhx += amp * f * d.x * cos(p); dhz += amp * f * d.y * cos(p);
+  }
+  {
+    vec2 d = vec2(-0.42, 0.91); float f = 1.02; float sp = 2.8; float amp = 0.017;
+    float p = dot(pos.xz, d) * f - uTime * sp;
     h += amp * sin(p); dhx += amp * f * d.x * cos(p); dhz += amp * f * d.y * cos(p);
   }
   pos.y += h;
@@ -448,19 +682,22 @@ varying vec3 vNormalW;
 void main() {
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 N = normalize(vNormalW);
-  float fres = pow(1.0 - abs(dot(N, V)), 3.0);
-  vec3 col = uDeep;
-  col = mix(col, vec3(0.35, 0.5, 0.62), fres * 0.65);
+  float facing = clamp(dot(N, V), 0.0, 1.0);
+  float fres = pow(1.0 - facing, 3.0);
+  vec3 sky = mix(vec3(0.008, 0.024, 0.042), vec3(0.028, 0.085, 0.1), fres);
+  vec3 col = mix(uDeep, sky, fres * 0.7);
+
   vec3 R = reflect(-normalize(uMoonDir), N);
-  float spec = pow(max(dot(R, V), 0.0), 180.0) * 1.6;
-  float glint = pow(max(dot(R, V), 0.0), 20.0) * 0.1;
-  col += vec3(0.75, 0.85, 1.0) * (spec + glint);
+  float rv = max(dot(R, V), 0.0);
+  col += vec3(0.72, 0.86, 1.0) * (pow(rv, 260.0) * 0.8 + pow(rv, 30.0) * 0.045);
+
   vec3 Ra = reflect(-normalize(uAuroraDir), N);
-  float specA = pow(max(dot(Ra, V), 0.0), 90.0);
-  col += vec3(0.12, 0.85, 0.5) * specA * 0.5;
-  float r = length(vWorldPos.xz / vec2(75.0, 110.0));
-  float edge = 1.0 - smoothstep(0.78, 1.0, r);
-  gl_FragColor = vec4(col, 0.88 * edge);
+  float av = max(dot(Ra, V), 0.0);
+  col += vec3(0.06, 0.55, 0.34) * pow(av, 36.0) * 0.15;
+  col += vec3(0.2, 0.85, 0.6) * pow(av, 180.0) * 0.34;
+
+  col += vec3(0.018, 0.05, 0.06) * fres * smoothstep(0.55, 1.0, N.y);
+  gl_FragColor = vec4(col, 0.96);
 }
 `
 
@@ -470,7 +707,11 @@ varying vec2 vUv;
 void main() {
   vUv = uv;
   vec3 pos = position;
-  pos.y += sin(uv.x * 18.0 + uTime * 0.25 + uv.y * 2.0) * (1.5 + uv.y * 3.0);
+  float fold = sin(uv.x * 21.0 + uTime * 0.28 + uv.y * 3.0) * 1.2
+    + sin(uv.x * 9.0 - uTime * 0.17) * 2.4;
+  pos.y += fold * (0.35 + uv.y * 0.65);
+  pos.x += sin(uv.x * 12.0 + uv.y * 5.0 + uTime * 0.1) * (1.2 + uv.y * 3.0);
+  pos.z += cos(uv.x * 10.0 - uTime * 0.08) * uv.y * 2.5;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
 }
 `
@@ -478,6 +719,9 @@ void main() {
 const AURORA_FRAG = /* glsl */ `
 uniform float uTime;
 uniform float uIntensity;
+uniform vec3 uColorA;
+uniform vec3 uColorB;
+uniform vec3 uColorC;
 varying vec2 vUv;
 float hash1(float p) { return fract(sin(p * 127.1) * 43758.5453); }
 float noise1(float x) {
@@ -497,19 +741,75 @@ float fbm1(float x) {
   return v;
 }
 void main() {
-  float n1 = fbm1(vUv.x * 6.0 + uTime * 0.12);
-  float n2 = fbm1(vUv.x * 14.0 - uTime * 0.2 + 43.0);
-  float curtain = 0.45 + 0.55 * n1;
-  curtain *= 0.7 + 0.3 * n2;
   float v = vUv.y;
-  float falloff = smoothstep(0.0, 0.18, v) * pow(1.0 - v, 1.5);
-  vec3 green = vec3(0.16, 1.0, 0.55);
-  vec3 teal = vec3(0.23, 1.0, 0.78);
-  vec3 purple = vec3(0.6, 0.28, 1.0);
-  vec3 col = mix(green, teal, smoothstep(0.0, 0.55, v));
-  col = mix(col, purple, smoothstep(0.55, 1.0, v) * 0.8);
-  float b = curtain * falloff * uIntensity;
-  gl_FragColor = vec4(col * b, b * 0.7);
+  float n1 = fbm1(vUv.x * 5.0 + uTime * 0.1);
+  float n2 = fbm1(vUv.x * 13.0 - uTime * 0.22 + 43.0);
+  float rays = fbm1(vUv.x * 34.0 + v * 2.6 + uTime * 0.3);
+  float fine = noise1(vUv.x * 150.0 - uTime * 0.55 + v * 3.0);
+  float streak = smoothstep(0.24, 0.82, rays) * (0.55 + 0.45 * fine);
+  float curtain = (0.28 + 0.72 * n1) * (0.55 + 0.45 * n2) * (0.3 + 0.95 * streak);
+  float falloff = smoothstep(0.0, 0.1, v) * pow(1.0 - v, 1.15);
+  float baseLine = smoothstep(0.1, 0.0, v);
+  vec3 col = mix(uColorA, uColorB, smoothstep(0.0, 0.52, v));
+  col = mix(col, uColorC, smoothstep(0.52, 1.0, v) * 0.78);
+  float b = (curtain * falloff * 1.35 + baseLine * 0.55) * uIntensity;
+  gl_FragColor = vec4(col * b, b * 0.72);
+}
+`
+
+const STAR_VERT = /* glsl */ `
+attribute float aSize;
+attribute vec3 aColor;
+attribute float aPhase;
+uniform float uTime;
+uniform float uPixelRatio;
+varying vec3 vColor;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float tw = 0.76 + 0.24 * sin(uTime * (0.4 + fract(aPhase) * 1.2) + aPhase * 27.0);
+  vColor = aColor * tw;
+  float dist = max(1.0, -mv.z);
+  gl_PointSize = clamp(aSize * uPixelRatio * (540.0 / dist), 1.0 * uPixelRatio, 9.0 * uPixelRatio);
+}
+`
+
+const STAR_FRAG = /* glsl */ `
+varying vec3 vColor;
+void main() {
+  vec2 p = gl_PointCoord - 0.5;
+  float d = length(p);
+  if (d > 0.5) discard;
+  float core = smoothstep(0.5, 0.0, d);
+  float glow = pow(core, 4.0);
+  float halo = pow(core, 1.6) * 0.24;
+  float cross = max(0.0, 1.0 - abs(p.x) * 16.0) * max(0.0, 1.0 - abs(p.y) * 3.2)
+    + max(0.0, 1.0 - abs(p.y) * 16.0) * max(0.0, 1.0 - abs(p.x) * 3.2);
+  gl_FragColor = vec4(vColor * (glow * 1.9 + halo + cross * 0.28), 1.0);
+}
+`
+
+const SNOW_VERT = /* glsl */ `
+attribute float aSize;
+uniform float uPixelRatio;
+varying float vFade;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float dist = max(1.0, -mv.z);
+  gl_PointSize = clamp(aSize * uPixelRatio * (130.0 / dist), 1.0 * uPixelRatio, 7.0 * uPixelRatio);
+  vFade = 0.35 + 0.65 * smoothstep(110.0, 35.0, dist);
+}
+`
+
+const SNOW_FRAG = /* glsl */ `
+varying float vFade;
+void main() {
+  vec2 p = gl_PointCoord - 0.5;
+  float d = length(p);
+  if (d > 0.5) discard;
+  float a = smoothstep(0.5, 0.0, d);
+  gl_FragColor = vec4(vec3(0.86, 0.93, 1.0), a * 0.72 * vFade);
 }
 `
 
@@ -1043,6 +1343,742 @@ function buildSled(woodMat) {
   return g
 }
 
+// ---------- extra arctic wildlife ----------
+
+function makeOwl(kit, flying = false) {
+  const g = new THREE.Group()
+  const { feather, dark, eye, beak } = kit
+  const bodyGeo = makeLoft([
+    { x: -0.42, cy: 0.03, ry: 0.18, rz: 0.20 },
+    { x: -0.25, cy: 0.02, ry: 0.30, rz: 0.32 },
+    { x: 0.00, cy: 0.00, ry: 0.35, rz: 0.36 },
+    { x: 0.25, cy: 0.00, ry: 0.31, rz: 0.32 },
+    { x: 0.44, cy: -0.01, ry: 0.22, rz: 0.24 },
+    { x: 0.56, cy: -0.01, ry: 0.17, rz: 0.19 }
+  ], 18)
+  bodyGeo.rotateZ(Math.PI / 2)
+  bodyGeo.translate(0, 0.42, 0)
+  g.add(new THREE.Mesh(bodyGeo, feather))
+
+  const head = new THREE.Group()
+  head.position.set(0.04, 1.12, 0)
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.27, 20, 16), feather)
+  skull.scale.set(1.05, 0.95, 1.0)
+  head.add(skull)
+  for (const s of [1, -1]) {
+    const disc = new THREE.Mesh(new THREE.SphereGeometry(0.15, 16, 12), feather)
+    disc.scale.set(0.35, 1.0, 0.82)
+    disc.position.set(0.21, 0.03, 0.09 * s)
+    head.add(disc)
+    const socket = new THREE.Mesh(new THREE.SphereGeometry(0.07, 14, 10), dark)
+    socket.scale.set(0.5, 0.95, 0.95)
+    socket.position.set(0.245, 0.04, 0.095 * s)
+    head.add(socket)
+    const iris = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 10), eye)
+    iris.position.set(0.285, 0.045, 0.095 * s)
+    head.add(iris)
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 8), dark)
+    pupil.position.set(0.322, 0.045, 0.095 * s)
+    head.add(pupil)
+    const tuft = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.2, 5), feather)
+    tuft.position.set(-0.02, 0.3, 0.14 * s)
+    tuft.rotation.x = -0.25 * s
+    tuft.rotation.z = 0.2
+    head.add(tuft)
+  }
+  const beakMesh = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.16, 6), beak)
+  beakMesh.rotation.z = -Math.PI / 2
+  beakMesh.position.set(0.31, -0.01, 0)
+  head.add(beakMesh)
+  g.add(head)
+
+  const tail = new THREE.Mesh(makeLoft([
+    { x: 0, cy: 0, ry: 0.16, rz: 0.09 },
+    { x: -0.3, cy: -0.04, ry: 0.2, rz: 0.07 },
+    { x: -0.62, cy: -0.08, ry: 0.13, rz: 0.04 }
+  ], 12), feather)
+  tail.position.set(-0.16, 0.34, 0)
+  tail.rotation.z = 0.15
+  g.add(tail)
+
+  let wingL = null
+  let wingR = null
+  if (flying) {
+    const wingGeoR = makeLoft([
+      { x: 0, cy: 0, ry: 0.035, rz: 0.2 },
+      { x: 0.25, cy: 0.02, ry: 0.045, rz: 0.3 },
+      { x: 0.55, cy: 0.04, ry: 0.03, rz: 0.23 },
+      { x: 0.84, cy: 0.05, ry: 0.012, rz: 0.08 }
+    ], 10)
+    wingGeoR.rotateY(-Math.PI / 2)
+    const wingGeoL = wingGeoR.clone()
+    wingGeoL.rotateY(Math.PI)
+    wingR = new THREE.Group()
+    wingR.position.set(0, 0.94, 0.25)
+    wingR.add(new THREE.Mesh(wingGeoR, feather))
+    wingL = new THREE.Group()
+    wingL.position.set(0, 0.94, -0.25)
+    wingL.add(new THREE.Mesh(wingGeoL, feather))
+    g.add(wingR, wingL)
+  } else {
+    for (const s of [1, -1]) {
+      const wing = new THREE.Mesh(new THREE.SphereGeometry(0.28, 14, 10), feather)
+      wing.scale.set(0.55, 1.55, 0.32)
+      wing.position.set(-0.06, 0.72, 0.3 * s)
+      wing.rotation.x = 0.16 * s
+      wing.rotation.z = 0.12
+      g.add(wing)
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.05, 0.02), dark)
+      bar.position.set(-0.06, 0.72, 0.39 * s)
+      bar.rotation.x = 0.16 * s
+      g.add(bar)
+      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.04, 0.1), dark)
+      foot.position.set(0.08, 0.03, 0.11 * s)
+      g.add(foot)
+    }
+  }
+  g.traverse((c) => { if (c.isMesh) c.castShadow = true })
+  return { group: g, head, tail, wingL, wingR, flying }
+}
+
+function makeSeal(kit) {
+  const g = new THREE.Group()
+  const { fur, dark, shine, whisker } = kit
+  g.add(new THREE.Mesh(makeLoft([
+    { x: -0.95, cy: 0.16, ry: 0.10, rz: 0.09 },
+    { x: -0.70, cy: 0.24, ry: 0.22, rz: 0.20 },
+    { x: -0.30, cy: 0.32, ry: 0.34, rz: 0.32 },
+    { x: 0.10, cy: 0.36, ry: 0.36, rz: 0.33 },
+    { x: 0.45, cy: 0.40, ry: 0.28, rz: 0.26 },
+    { x: 0.70, cy: 0.45, ry: 0.20, rz: 0.19 }
+  ], 20), fur))
+
+  const head = new THREE.Group()
+  head.position.set(0.68, 0.46, 0)
+  head.add(new THREE.Mesh(makeLoft([
+    { x: -0.08, cy: 0, ry: 0.17, rz: 0.16 },
+    { x: 0.08, cy: 0.02, ry: 0.19, rz: 0.18 },
+    { x: 0.22, cy: 0, ry: 0.15, rz: 0.14 },
+    { x: 0.34, cy: -0.03, ry: 0.10, rz: 0.095 },
+    { x: 0.43, cy: -0.05, ry: 0.07, rz: 0.075 }
+  ], 18), fur))
+  const eyeGeo = new THREE.SphereGeometry(0.04, 16, 12)
+  const shineGeo = new THREE.SphereGeometry(0.013, 10, 8)
+  for (const s of [1, -1]) {
+    const eye = new THREE.Mesh(eyeGeo, dark)
+    eye.position.set(0.17, 0.075, 0.145 * s)
+    head.add(eye)
+    const glint = new THREE.Mesh(shineGeo, shine)
+    glint.position.set(0.185, 0.088, 0.157 * s)
+    head.add(glint)
+    for (let i = 0; i < 3; i++) {
+      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.3, 5), whisker)
+      w.position.set(0.36, -0.045 - i * 0.028, (0.13 + i * 0.02) * s)
+      w.rotation.z = Math.PI / 2
+      w.rotation.y = -0.35 * s
+      head.add(w)
+    }
+  }
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 10), dark)
+  nose.scale.set(0.85, 0.7, 1.1)
+  nose.position.set(0.44, -0.045, 0)
+  head.add(nose)
+  g.add(head)
+
+  for (const s of [1, -1]) {
+    const flipper = new THREE.Mesh(new THREE.SphereGeometry(0.3, 12, 8), fur)
+    flipper.scale.set(0.85, 0.16, 0.42)
+    flipper.position.set(0.32, 0.13, 0.42 * s)
+    flipper.rotation.y = 0.55 * s
+    flipper.rotation.z = 0.1
+    g.add(flipper)
+  }
+  const tail = new THREE.Group()
+  tail.position.set(-0.95, 0.16, 0)
+  for (const s of [1, -1]) {
+    const fl = new THREE.Mesh(new THREE.SphereGeometry(0.3, 12, 8), dark)
+    fl.scale.set(1.35, 0.16, 0.55)
+    fl.position.set(-0.18, 0.02, 0.15 * s)
+    fl.rotation.y = 0.5 * s
+    tail.add(fl)
+  }
+  g.add(tail)
+  g.traverse((c) => { if (c.isMesh) c.castShadow = true })
+  return { group: g, head, tail }
+}
+
+function makeOrca(kit) {
+  const g = new THREE.Group()
+  const { black, white, grey, eye } = kit
+  const bodyGeo = makeLoft([
+    { x: -2.0, cy: 0, ry: 0.10, rz: 0.08 },
+    { x: -1.65, cy: 0, ry: 0.24, rz: 0.16 },
+    { x: -1.0, cy: 0, ry: 0.42, rz: 0.30 },
+    { x: -0.2, cy: 0, ry: 0.52, rz: 0.40 },
+    { x: 0.6, cy: 0, ry: 0.54, rz: 0.42 },
+    { x: 1.25, cy: 0, ry: 0.44, rz: 0.36 },
+    { x: 1.75, cy: 0, ry: 0.28, rz: 0.24 },
+    { x: 2.05, cy: 0, ry: 0.10, rz: 0.09 }
+  ], 20)
+  bodyGeo.rotateY(-Math.PI / 2)
+  g.add(new THREE.Mesh(bodyGeo, black))
+
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(0.5, 18, 12), white)
+  belly.scale.set(0.82, 0.26, 1.8)
+  belly.position.set(0, -0.4, 0.45)
+  g.add(belly)
+  const chin = new THREE.Mesh(new THREE.SphereGeometry(0.2, 14, 10), white)
+  chin.scale.set(0.9, 0.55, 1.5)
+  chin.position.set(0, -0.22, 1.68)
+  g.add(chin)
+  for (const s of [1, -1]) {
+    const patch = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 10), white)
+    patch.scale.set(0.46, 0.35, 1.25)
+    patch.position.set(0.385 * s, 0.13, 1.35)
+    patch.rotation.z = 0.15 * s
+    g.add(patch)
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.035, 10, 8), eye)
+    pupil.position.set(0.43 * s, 0.1, 1.27)
+    g.add(pupil)
+  }
+
+  const finGeo = makeLoft([
+    { x: 0, cy: 0, ry: 0.04, rz: 0.36 },
+    { x: 0.3, cy: 0, ry: 0.035, rz: 0.3 },
+    { x: 0.62, cy: 0.01, ry: 0.028, rz: 0.18 },
+    { x: 0.88, cy: 0.02, ry: 0.014, rz: 0.08 }
+  ], 12)
+  finGeo.rotateZ(Math.PI / 2)
+  const dorsal = new THREE.Mesh(finGeo, black)
+  dorsal.position.set(0, 0.46, -0.25)
+  dorsal.rotation.x = -0.26
+  g.add(dorsal)
+  // pale saddle patch behind the dorsal fin, visible whenever the orca surfaces
+  const saddle = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 8), grey)
+  saddle.scale.set(0.62, 0.16, 1.45)
+  saddle.position.set(0, 0.46, -0.72)
+  g.add(saddle)
+
+  for (const s of [1, -1]) {
+    const pec = new THREE.Mesh(new THREE.SphereGeometry(0.3, 12, 8), black)
+    pec.scale.set(0.95, 0.2, 0.62)
+    pec.position.set(0.52 * s, -0.2, 0.55)
+    pec.rotation.z = 0.5 * s
+    pec.rotation.y = -0.45 * s
+    g.add(pec)
+  }
+
+  const tail = new THREE.Group()
+  tail.position.set(0, 0, -1.86)
+  for (const s of [1, -1]) {
+    const fluke = new THREE.Mesh(new THREE.SphereGeometry(0.42, 14, 8), black)
+    fluke.scale.set(1.35, 0.16, 0.7)
+    fluke.position.set(0.48 * s, 0, -0.28)
+    fluke.rotation.y = 0.4 * s
+    tail.add(fluke)
+  }
+  g.add(tail)
+  g.traverse((c) => { if (c.isMesh) c.castShadow = false })
+  return { group: g, tail, dorsal }
+}
+
+// ---------- structures (extended camp) ----------
+
+function buildCabin(mats) {
+  const g = new THREE.Group()
+  const { log, logEnd, roof, snow, stone, window: windowMat, door, ice, metal, lantern } = mats
+  const addBox = (w, h, d, mat, x, y, z, rx = 0, ry = 0, rz = 0, parent = g) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat)
+    m.position.set(x, y, z)
+    m.rotation.set(rx, ry, rz)
+    m.castShadow = true
+    m.receiveShadow = true
+    parent.add(m)
+    return m
+  }
+  const W = 6.2, D = 4.8, H = 2.75, base = 0.7
+  addBox(W + 0.4, base, D + 0.25, stone, 0, base / 2, 0)
+  addBox(W, H, D, log, 0, base + H / 2, 0)
+  const wallTop = base + H
+
+  // gables
+  const gShape = new THREE.Shape()
+  gShape.moveTo(-D / 2 - 0.15, 0)
+  gShape.lineTo(D / 2 + 0.15, 0)
+  gShape.lineTo(0, 2.15)
+  gShape.closePath()
+  const gGeo = new THREE.ExtrudeGeometry(gShape, { depth: 0.26, bevelEnabled: false })
+  gGeo.rotateY(Math.PI / 2)
+  gGeo.translate(-0.13, 0, 0)
+  for (const sx of [-1, 1]) {
+    const gable = new THREE.Mesh(gGeo, log)
+    gable.position.set(sx * (W / 2 - 0.13), wallTop, 0)
+    gable.castShadow = true
+    g.add(gable)
+  }
+
+  // roof + snow slabs
+  const ridgeY = wallTop + 2.15
+  const halfSpan = D / 2 + 0.85
+  const rise = 2.15
+  const slopeLen = Math.hypot(halfSpan, rise)
+  const ang = Math.atan2(rise, halfSpan)
+  for (const s of [1, -1]) {
+    addBox(W + 1.25, 0.16, slopeLen + 0.12, roof, 0, (ridgeY + wallTop) / 2, s * halfSpan / 2, s * ang, 0, 0)
+    addBox(
+      W + 1.45, 0.28, slopeLen + 0.16, snow,
+      0, (ridgeY + wallTop) / 2 + Math.cos(ang) * 0.3,
+      s * (halfSpan / 2 + Math.sin(ang) * 0.3), s * ang, 0, 0
+    )
+  }
+  const ridgeCap = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, W + 1.5, 8), snow)
+  ridgeCap.rotation.z = Math.PI / 2
+  ridgeCap.position.set(0, ridgeY + 0.14, 0)
+  ridgeCap.castShadow = true
+  g.add(ridgeCap)
+
+  // icicles under both eaves
+  const dum = new THREE.Object3D()
+  const icGeo = new THREE.ConeGeometry(0.06, 0.6, 6)
+  const icicles = new THREE.InstancedMesh(icGeo, ice, 26)
+  for (let i = 0; i < 26; i++) {
+    const s = i < 13 ? 1 : -1
+    const x = -W / 2 - 0.45 + ((i % 13) / 12) * (W + 0.9)
+    const len = 0.45 + ((i * 37) % 10) / 10 * 0.95
+    dum.position.set(x, wallTop - 0.28 - len / 2, s * (halfSpan + 0.02))
+    dum.rotation.set(Math.PI, 0, 0)
+    dum.scale.set(1, len / 0.6, 1)
+    dum.updateMatrix()
+    icicles.setMatrixAt(i, dum.matrix)
+  }
+  icicles.instanceMatrix.needsUpdate = true
+  g.add(icicles)
+
+  // protruding log ends at the four corners
+  const endGeo = new THREE.CylinderGeometry(0.22, 0.22, 0.55, 10)
+  endGeo.rotateX(Math.PI / 2)
+  const logEnds = new THREE.InstancedMesh(endGeo, logEnd, 20)
+  let ei = 0
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      for (let k = 0; k < 5; k++) {
+        dum.position.set(sx * (W / 2 - 0.08), base + 0.35 + k * 0.47, sz * (D / 2 + 0.06))
+        dum.rotation.set(0, 0, 0)
+        dum.scale.set(1, 1, 1)
+        dum.updateMatrix()
+        logEnds.setMatrixAt(ei++, dum.matrix)
+      }
+    }
+  }
+  logEnds.instanceMatrix.needsUpdate = true
+  g.add(logEnds)
+
+  // stone chimney
+  addBox(0.8, 2.4, 0.8, stone, 1.9, wallTop + 1.1, -0.9)
+  addBox(1.0, 0.18, 1.0, stone, 1.9, wallTop + 2.38, -0.9)
+  addBox(0.36, 0.14, 0.36, metal, 1.9, wallTop + 2.54, -0.9)
+
+  // framed lit windows
+  const addWindow = (x, y, z, ry) => {
+    const wg = new THREE.Group()
+    wg.position.set(x, y, z)
+    wg.rotation.y = ry
+    const glass = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 0.92), windowMat)
+    glass.position.z = 0.045
+    wg.add(glass)
+    for (const [bw, bh, bx, by] of [
+      [1.4, 0.13, 0, 0.53], [1.4, 0.13, 0, -0.53],
+      [0.13, 1.19, -0.64, 0], [0.13, 1.19, 0.64, 0],
+      [0.05, 0.93, 0, 0]
+    ]) {
+      const f = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, 0.12), roof)
+      f.position.set(bx, by, 0.08)
+      f.castShadow = true
+      wg.add(f)
+    }
+    g.add(wg)
+  }
+  addWindow(1.45, base + 1.72, D / 2 + 0.02, 0)
+  addWindow(-0.4, base + 1.72, -D / 2 - 0.02, Math.PI)
+  addWindow(W / 2 + 0.02, base + 1.7, 0.35, Math.PI / 2)
+  addWindow(-W / 2 - 0.02, base + 1.7, -0.5, -Math.PI / 2)
+
+  // door + frame
+  addBox(0.98, 1.86, 0.1, door, -1.25, base + 0.95, D / 2 + 0.05)
+  addBox(0.36, 0.55, 0.03, roof, -1.45, base + 0.55, D / 2 + 0.11)
+  addBox(0.36, 0.55, 0.03, roof, -1.05, base + 0.55, D / 2 + 0.11)
+  addBox(0.36, 0.55, 0.03, roof, -1.45, base + 1.2, D / 2 + 0.11)
+  addBox(0.36, 0.55, 0.03, roof, -1.05, base + 1.2, D / 2 + 0.11)
+  addBox(1.3, 0.16, 0.18, roof, -1.25, base + 1.96, D / 2 + 0.08)
+  addBox(0.15, 2.02, 0.18, roof, -1.82, base + 1.0, D / 2 + 0.08)
+  addBox(0.15, 2.02, 0.18, roof, -0.68, base + 1.0, D / 2 + 0.08)
+  const doorPane = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.42), windowMat)
+  doorPane.position.set(-1.25, base + 1.5, D / 2 + 0.11)
+  g.add(doorPane)
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), metal)
+  knob.position.set(-0.86, base + 0.98, D / 2 + 0.13)
+  g.add(knob)
+
+  // porch deck, steps, canopy
+  addBox(3.3, 0.14, 1.4, roof, -1.0, 0.62, D / 2 + 0.7)
+  addBox(0.14, 1.95, 0.14, roof, -2.45, 1.62, D / 2 + 1.24)
+  addBox(0.14, 1.95, 0.14, roof, 0.45, 1.62, D / 2 + 1.24)
+  addBox(1.3, 0.13, 0.55, roof, -1.0, 0.38, D / 2 + 1.72)
+  addBox(1.3, 0.13, 0.55, roof, -1.0, 0.17, D / 2 + 2.14)
+  addBox(3.6, 0.12, 1.75, roof, -1.0, 2.66, D / 2 + 0.66, 0.3, 0, 0)
+  addBox(3.8, 0.16, 1.86, snow, -1.0, 2.82 + Math.cos(0.3) * 0.08, D / 2 + 0.7, 0.3, 0, 0)
+
+  // hanging porch lantern
+  addBox(0.05, 0.32, 0.05, metal, -1.1, 2.47, D / 2 + 1.05)
+  addBox(0.24, 0.34, 0.24, metal, -1.1, 2.2, D / 2 + 1.05)
+  addBox(0.16, 0.24, 0.16, lantern, -1.1, 2.2, D / 2 + 1.05)
+  const lampCap = new THREE.Mesh(new THREE.ConeGeometry(0.2, 0.16, 4), metal)
+  lampCap.rotation.y = Math.PI / 4
+  lampCap.position.set(-1.1, 2.45, D / 2 + 1.05)
+  g.add(lampCap)
+  const porchLight = new THREE.PointLight(0xffb45a, 11, 18, 2)
+  porchLight.position.set(-1.1, 2.05, D / 2 + 1.05)
+  g.add(porchLight)
+
+  // snow drifts banking the foundation
+  for (const [sx, sz, sc] of [[-W / 2 + 0.4, D / 2 + 0.75, 1.25], [W / 2 - 0.2, -D / 2 - 0.35, 1.45], [-W / 2 - 0.35, -D / 2 + 0.2, 1.15]]) {
+    const drift = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2), snow)
+    drift.position.set(sx, 0.06, sz)
+    drift.scale.set(sc, sc * 0.38, sc * 0.8)
+    drift.receiveShadow = true
+    g.add(drift)
+  }
+
+  return {
+    group: g,
+    chimneyTop: new THREE.Vector3(1.9, wallTop + 2.7, -0.9),
+    porchLight
+  }
+}
+
+function buildDome(mats) {
+  const g = new THREE.Group()
+  const { panel, metal, glass, window: windowMat, door } = mats
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(4.5, 4.85, 1.25, 36), panel)
+  base.position.y = 0.625
+  base.castShadow = true
+  base.receiveShadow = true
+  g.add(base)
+  const trimLow = new THREE.Mesh(new THREE.TorusGeometry(4.87, 0.09, 8, 52), metal)
+  trimLow.rotation.x = Math.PI / 2
+  trimLow.position.y = 0.14
+  g.add(trimLow)
+  const trimTop = new THREE.Mesh(new THREE.TorusGeometry(4.56, 0.11, 8, 52), metal)
+  trimTop.rotation.x = Math.PI / 2
+  trimTop.position.y = 1.24
+  g.add(trimTop)
+
+  // drum seams
+  for (let k = 0; k < 12; k++) {
+    const a = (k / 12) * Math.PI * 2 + 0.26
+    const seam = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.05, 0.06), metal)
+    seam.position.set(Math.sin(a) * 4.68, 0.7, Math.cos(a) * 4.68)
+    seam.rotation.y = a
+    g.add(seam)
+  }
+  // lit base windows (skip the door side at local +Z)
+  const wGeo = new THREE.PlaneGeometry(1.05, 0.52)
+  for (let k = 1; k < 8; k++) {
+    const a = (k / 8) * Math.PI * 2
+    const win = new THREE.Mesh(wGeo, windowMat)
+    win.position.set(Math.sin(a) * 4.66, 0.88, Math.cos(a) * 4.66)
+    win.rotation.y = a
+    g.add(win)
+  }
+  // door on +Z
+  const doorBox = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.42, 0.12), door)
+  doorBox.position.set(0, 0.84, 4.68)
+  g.add(doorBox)
+  const doorWin = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.48), windowMat)
+  doorWin.position.set(0, 1.02, 4.75)
+  g.add(doorWin)
+  for (const [bw, bh, bx, by] of [[1.5, 0.15, 0, 1.62], [0.15, 1.55, -0.7, 0.87], [0.15, 1.55, 0.7, 0.87]]) {
+    const f = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, 0.16), metal)
+    f.position.set(bx, by, 4.66)
+    g.add(f)
+  }
+
+  // glass hemisphere + rib cage
+  const domeGeo = new THREE.SphereGeometry(4.28, 36, 20, 0, Math.PI * 2, 0, Math.PI / 2)
+  domeGeo.scale(1, 0.82, 1)
+  const glassDome = new THREE.Mesh(domeGeo, glass)
+  glassDome.position.y = 1.24
+  g.add(glassDome)
+  const ribGeo = new THREE.TorusGeometry(4.29, 0.055, 6, 28, Math.PI)
+  ribGeo.scale(1, 0.82, 1)
+  for (let k = 0; k < 6; k++) {
+    const rib = new THREE.Mesh(ribGeo, metal)
+    rib.position.y = 1.24
+    rib.rotation.y = (k / 6) * Math.PI
+    g.add(rib)
+  }
+  for (const phi of [Math.PI / 6, Math.PI / 3]) {
+    const latGeo = new THREE.TorusGeometry(4.29 * Math.cos(phi), 0.05, 6, 48)
+    latGeo.rotateX(Math.PI / 2)
+    const lat = new THREE.Mesh(latGeo, metal)
+    lat.position.y = 1.24 + 4.29 * 0.82 * Math.sin(phi)
+    g.add(lat)
+  }
+  const oculus = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.56, 0.34, 16), metal)
+  oculus.position.y = 1.24 + 4.29 * 0.82 + 0.1
+  g.add(oculus)
+
+  // interior: warm core lamp, console ring, telescope
+  const warmMat = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(2.4, 1.45, 0.62) })
+  const coreLamp = new THREE.Mesh(new THREE.SphereGeometry(0.4, 18, 14), warmMat)
+  coreLamp.position.set(0, 3.3, 0)
+  g.add(coreLamp)
+  const consoleMat = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.35, 1.15, 1.4) })
+  const consoleGeo = new THREE.TorusGeometry(2.35, 0.045, 6, 48)
+  consoleGeo.rotateX(Math.PI / 2)
+  const consoleRing = new THREE.Mesh(consoleGeo, consoleMat)
+  consoleRing.position.y = 1.33
+  g.add(consoleRing)
+  const desk = new THREE.Mesh(new THREE.CylinderGeometry(2.35, 2.5, 0.8, 28, 1, true), metal)
+  desk.position.y = 1.56
+  g.add(desk)
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.24, 1.9, 10), metal)
+  post.position.set(-0.9, 1.98, 0.2)
+  g.add(post)
+  const tele = new THREE.Group()
+  tele.position.set(-0.9, 2.05, 0.2)
+  tele.rotation.x = -0.55
+  const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 2.8, 16), metal)
+  tube.position.y = 1.4
+  tele.add(tube)
+  const lens = new THREE.Mesh(new THREE.SphereGeometry(0.21, 14, 10), consoleMat)
+  lens.position.y = 2.82
+  tele.add(lens)
+  g.add(tele)
+  const interiorLight = new THREE.PointLight(0xffc078, 18, 26, 2)
+  interiorLight.position.set(0, 2.55, 0)
+  g.add(interiorLight)
+
+  g.traverse((c) => { if (c.isMesh) c.castShadow = true })
+  glassDome.castShadow = false
+  return { group: g, interiorLight, warmMat, consoleMat }
+}
+
+function buildGlacierArch(ice, iceDeep, icicle, cave) {
+  const g = new THREE.Group()
+  const shape = new THREE.Shape()
+  shape.moveTo(-13.4, -1.6)
+  shape.lineTo(-12.8, 3.2)
+  shape.quadraticCurveTo(-12.4, 8.2, -8.6, 11.2)
+  shape.quadraticCurveTo(-4.6, 14.8, 0.2, 15.4)
+  shape.quadraticCurveTo(5.6, 14.9, 9.4, 11.4)
+  shape.quadraticCurveTo(12.5, 8.0, 12.8, 3.0)
+  shape.lineTo(13.4, -1.6)
+  shape.lineTo(-13.4, -1.6)
+  const hole = new THREE.Path()
+  hole.moveTo(-5.8, -1.5)
+  hole.lineTo(-5.8, 3.1)
+  hole.quadraticCurveTo(-5.7, 7.8, -2.6, 9.3)
+  hole.quadraticCurveTo(0.2, 10.4, 2.6, 9.2)
+  hole.quadraticCurveTo(5.7, 7.7, 5.8, 3.0)
+  hole.lineTo(5.8, -1.5)
+  hole.closePath()
+  shape.holes.push(hole)
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 7.4, bevelEnabled: true, bevelThickness: 0.9, bevelSize: 0.8, bevelSegments: 3, curveSegments: 18
+  })
+  geo.translate(0, 0, -7.4)
+  // planar UVs across the arch face (ExtrudeGeometry UVs are raw shape coords,
+  // which would tile the ice texture into regular stripes)
+  const archPos = geo.attributes.position
+  const archUv = geo.attributes.uv
+  for (let i = 0; i < archPos.count; i++) {
+    archUv.setXY(i, (archPos.getX(i) + 14) / 28, (archPos.getY(i) + 2) / 18)
+  }
+  archUv.needsUpdate = true
+  const wall = new THREE.Mesh(geo, ice)
+  wall.castShadow = true
+  wall.receiveShadow = true
+  g.add(wall)
+
+  // seracs hugging the sides and crown of the arch
+  const seracs = [
+    [-15.5, 3.2, -3.5, 4.2, 6.0, 3.8, 0.3],
+    [14.8, 2.8, -4.0, 4.6, 6.6, 4.0, -0.2],
+    [-11.8, 1.2, -5.2, 3.2, 4.6, 3.2, 0.8],
+    [11.4, 1.6, -5.8, 3.0, 5.2, 3.0, -0.6],
+    [-8.0, 8.2, -5.8, 3.8, 3.3, 3.2, 0.2],
+    [8.6, 8.8, -5.9, 3.6, 3.5, 3.0, -0.1]
+  ]
+  const sGeo = new THREE.IcosahedronGeometry(1, 1)
+  for (const [sx, sy, sz, ssx, ssy, ssz, ry] of seracs) {
+    const m = new THREE.Mesh(sGeo, iceDeep)
+    m.position.set(sx, sy, sz)
+    m.rotation.set(0.2, ry, 0.1)
+    m.scale.set(ssx, ssy, ssz)
+    m.castShadow = true
+    g.add(m)
+  }
+
+  // hanging icicles following the cave rim
+  const topAt = (x) => 3.15 + 6.05 * Math.sqrt(Math.max(0, 1 - (x / 5.8) * (x / 5.8)))
+  const count = 18
+  const icGeo = new THREE.ConeGeometry(0.1, 0.6, 6)
+  icGeo.rotateX(Math.PI)
+  icGeo.translate(0, -0.3, 0)
+  const im = new THREE.InstancedMesh(icGeo, icicle, count)
+  const dum = new THREE.Object3D()
+  for (let i = 0; i < count; i++) {
+    const x = -5.3 + (i / (count - 1)) * 10.6
+    const len = 0.55 + ((i * 29) % 10) / 10 * 1.05
+    dum.position.set(x, topAt(x) - 0.12, 0.35 + (i % 3) * 0.16)
+    dum.scale.set(0.7 + ((i * 13) % 7) / 10, len / 0.6, 0.7 + ((i * 11) % 5) / 10)
+    dum.rotation.set(0, 0, 0)
+    dum.updateMatrix()
+    im.setMatrixAt(i, dum.matrix)
+  }
+  im.count = count
+  im.instanceMatrix.needsUpdate = true
+  g.add(im)
+
+  // glowing cave interior backing
+  const caveMesh = new THREE.Mesh(new THREE.PlaneGeometry(11.3, 11.2), cave)
+  caveMesh.position.set(0, 4.2, -6.9)
+  g.add(caveMesh)
+  return { group: g }
+}
+
+function buildSnowmobile(mats) {
+  const g = new THREE.Group()
+  const { paint, dark, metal, glass, headlight } = mats
+  const addBox = (w, h, d, mat, x, y, z, rx = 0, ry = 0, rz = 0) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat)
+    m.position.set(x, y, z)
+    m.rotation.set(rx, ry, rz)
+    m.castShadow = true
+    g.add(m)
+    return m
+  }
+  addBox(2.5, 0.3, 0.62, dark, -0.25, 0.42, 0)
+  addBox(1.9, 0.12, 0.86, paint, -0.05, 0.62, 0)
+  addBox(1.25, 0.34, 0.8, paint, 0.55, 0.78, 0, 0, 0, -0.18)
+  addBox(0.5, 0.2, 0.6, paint, 0.98, 0.64, 0, 0, 0, -0.5)
+  addBox(0.04, 0.58, 0.72, glass, 0.86, 1.18, 0, 0, 0, -0.36)
+  addBox(1.25, 0.2, 0.62, dark, -0.65, 1.02, 0)
+  addBox(0.14, 0.42, 0.62, dark, -1.25, 1.14, 0, 0, 0, 0.16)
+  const barGeo = new THREE.CylinderGeometry(0.035, 0.035, 1.0, 8)
+  barGeo.rotateX(Math.PI / 2)
+  const bar = new THREE.Mesh(barGeo, metal)
+  bar.position.set(0.42, 1.15, 0)
+  g.add(bar)
+  addBox(0.05, 0.44, 0.05, metal, 0.42, 0.92, 0, 0, 0, -0.2)
+  for (const s of [1, -1]) {
+    addBox(1.55, 0.07, 0.16, dark, 1.2, 0.08, 0.38 * s)
+    addBox(0.56, 0.07, 0.16, dark, 1.98, 0.17, 0.38 * s, 0, 0, 0.32)
+    addBox(0.05, 0.42, 0.05, metal, 0.95, 0.34, 0.38 * s)
+    addBox(0.05, 0.42, 0.05, metal, 1.48, 0.34, 0.38 * s)
+  }
+  addBox(1.65, 0.36, 0.5, dark, -0.55, 0.28, 0)
+  for (let i = 0; i < 6; i++) addBox(0.1, 0.04, 0.56, metal, -1.22 + i * 0.25, 0.11, 0)
+  addBox(0.65, 0.1, 0.74, metal, -1.55, 0.82, 0)
+  addBox(0.32, 0.4, 0.44, paint, -1.55, 1.07, 0)
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 10), headlight)
+  lamp.position.set(1.13, 0.86, 0)
+  g.add(lamp)
+  return g
+}
+
+function makeLanternPost(woodMat, metalMat, lanternMat, glowTex, h = 2.8) {
+  const g = new THREE.Group()
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.1, h, 8), woodMat)
+  post.position.y = h / 2
+  post.castShadow = true
+  g.add(post)
+  const base = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.18, 0.32), woodMat)
+  base.position.y = 0.09
+  g.add(base)
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.07, 0.07), woodMat)
+  arm.position.set(0.27, h - 0.1, 0)
+  g.add(arm)
+  const brace = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.05, 0.05), woodMat)
+  brace.position.set(0.15, h - 0.36, 0)
+  brace.rotation.z = 0.65
+  g.add(brace)
+  const lx = 0.5, ly = h - 0.58
+  const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.24, 6), metalMat)
+  chain.position.set(lx, h - 0.23, 0)
+  g.add(chain)
+  const cage = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.36, 0.26), metalMat)
+  cage.position.set(lx, ly, 0)
+  g.add(cage)
+  const glow = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.26, 0.18), lanternMat)
+  glow.position.set(lx, ly, 0)
+  g.add(glow)
+  const cap = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.18, 4), metalMat)
+  cap.rotation.y = Math.PI / 4
+  cap.position.set(lx, ly + 0.27, 0)
+  g.add(cap)
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTex, color: new THREE.Color().setRGB(1.4, 0.8, 0.35),
+    transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false
+  }))
+  halo.position.set(lx, ly, 0)
+  halo.scale.setScalar(1.9)
+  g.add(halo)
+  return { group: g, halo }
+}
+
+function buildRadioMast(metal, dark, beaconMat) {
+  const g = new THREE.Group()
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.14, 7.2, 8), metal)
+  pole.position.y = 3.6
+  pole.castShadow = true
+  g.add(pole)
+  for (let i = 0; i < 6; i++) {
+    const y = 1.2 + i * 0.95
+    const len = 1.15 - i * 0.1
+    const b1 = new THREE.Mesh(new THREE.BoxGeometry(len, 0.045, 0.045), metal)
+    b1.position.y = y
+    b1.rotation.y = i % 2 ? 0 : Math.PI / 2
+    g.add(b1)
+    const b2 = b1.clone()
+    b2.rotation.y = i % 2 ? Math.PI / 2 : 0
+    g.add(b2)
+  }
+  const dishGeo = new THREE.CylinderGeometry(0.62, 0.42, 0.22, 14)
+  const d1 = new THREE.Mesh(dishGeo, metal)
+  d1.position.set(0.42, 4.9, 0)
+  d1.rotation.set(1.15, 0, 0.55)
+  g.add(d1)
+  const feed1 = new THREE.Mesh(new THREE.SphereGeometry(0.08, 8, 6), dark)
+  feed1.position.set(0.75, 5.1, 0)
+  g.add(feed1)
+  const d2 = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.34, 0.18, 12), metal)
+  d2.position.set(-0.3, 5.75, 0.1)
+  d2.rotation.set(1.2, 0, -0.55)
+  g.add(d2)
+
+  const spin = new THREE.Group()
+  spin.position.set(0, 7.0, 0)
+  for (let k = 0; k < 3; k++) {
+    const a = k * (Math.PI * 2 / 3)
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.03, 0.03), metal)
+    arm.position.set(Math.cos(a) * 0.25, 0, Math.sin(a) * 0.25)
+    arm.rotation.y = -a
+    spin.add(arm)
+    const cup = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 7, 0, Math.PI, 0, Math.PI), dark)
+    cup.position.set(Math.cos(a) * 0.5, 0, Math.sin(a) * 0.5)
+    cup.scale.set(1, 1.2, 1)
+    spin.add(cup)
+  }
+  g.add(spin)
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.11, 12, 8), beaconMat)
+  beacon.position.set(0, 7.28, 0)
+  g.add(beacon)
+  g.traverse((c) => { if (c.isMesh) c.castShadow = true })
+  return { group: g, spin, beacon }
+}
+
 // ---------- trees ----------
 
 function makeSeededRand(seed) {
@@ -1135,142 +2171,112 @@ function buildPineGeos(rand) {
 
 // ---------- scene ----------
 
+const SKY_VERT = /* glsl */ `
+varying vec3 vDir;
+void main() {
+  vDir = normalize(position);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`
+
+const SKY_FRAG = /* glsl */ `
+varying vec3 vDir;
+void main() {
+  vec3 d = normalize(vDir);
+  float h = clamp(d.y, -1.0, 1.0);
+  vec3 zenith = vec3(0.002, 0.005, 0.016);
+  vec3 horizon = vec3(0.012, 0.04, 0.062);
+  vec3 below = vec3(0.006, 0.012, 0.022);
+  vec3 col = mix(horizon, zenith, smoothstep(0.0, 0.58, h));
+  col = mix(below, col, smoothstep(-0.15, 0.05, h));
+  float band = exp(-pow((h - 0.07) / 0.18, 2.0));
+  col += vec3(0.012, 0.062, 0.055) * band;
+  gl_FragColor = vec4(col, 1.0);
+}
+`
+
+const CAMP_PAD_DEFS = [
+  { name: 'cabin', x: 27.2, z: 10.2, inner: 4.5, outer: 9.2 },
+  { name: 'dome', x: 34.4, z: 17.2, inner: 5.0, outer: 9.6 },
+  { name: 'fire', x: 24.0, z: 18.2, inner: 2.2, outer: 4.2 },
+  { name: 'igloo', x: 26.4, z: 29.6, inner: 2.9, outer: 5.4 },
+  { name: 'tent', x: 31.6, z: 25.2, inner: 2.2, outer: 4.4 },
+  { name: 'snowmobile', x: 21.7, z: 5.0, inner: 1.8, outer: 3.6 },
+  { name: 'mast', x: 42.2, z: 10.2, inner: 1.4, outer: 2.8 }
+]
+const LANTERN_POSTS = [
+  { x: 22.3, z: 12.6 },
+  { x: 22.8, z: 19.8 },
+  { x: 22.2, z: 26.4 }
+]
+const OVERVIEW_CAM = [10, 12.5, 48]
+const OVERVIEW_TARGET = [16.5, 4.8, -10]
+
 export function useArcticScene(containerRef) {
-  let renderer, scene, camera, orbit, frame, stopCameraMove
+  let renderer, scene, camera, orbit, frame, stopCameraMove, composer, bloomPass
   let disposed = false
+  let focusController = null
   const autoRotate = ref(true)
+  const focusKey = ref('overview')
   const texAssets = []
 
-  let icebergs = []
-  let packIce = []
-  let auroraGroup = null
-  let snowPts = null
-  let waterMat = null
-  let fireLight = null
-  const flames = []
-  const smokes = []
-
-  // animals (all built facing +X)
   const bears = []
   const foxes = []
   const reindeer = []
-  const occupiedSpots = []
-  // flat building pads: structures sink their footprint into a level patch
-  // of terrain instead of draping over its natural noise
+  const perchedOwls = []
+  const flyingOwls = []
+  const seals = []
+  const orcas = []
+  const icebergs = []
+  const floatingIce = []
+  const flames = []
+  const smokes = []
+  const lanternHalos = []
+  const wisps = []
+  const shootingStars = []
   const buildingPads = []
+  const occupiedSpots = []
+
+  let waterMat = null
+  let snowParticleMat = null
+  let auroraMats = []
+  let auroraGroup = null
+  let starSkyMat = null
+  let skyDomeMat = null
+  let snowPts = null
+  let fireLight = null
+  let caveLight = null
+  let cabin = null
+  let dome = null
+  let radar = null
+  let sealFloeGroup = null
+  let sealFloeBaseY = WATER_Y + 0.12
+  let floeIM = null
+  let floeDummy = null
+  let floeBaseY = WATER_Y + 0.09
+  let campPose = null
+  let glacierPose = null
+  let smokeTex = null
+  let mistTex = null
+  let shootingTimer = 5
+  let shootingCursor = 0
+  let radarBeaconMat = null
+  let mistMat = null
 
   function toggleAutoRotate() {
     autoRotate.value = !autoRotate.value
   }
 
-  // true when (x, z) sits inside (or close to) a structure's footprint
+  function focusOn(key) {
+    focusController?.(key)
+  }
+
+  function getGround(x, z) {
+    return applyBuildingPads(x, z, getHeight(x, z), buildingPads)
+  }
+
   function inBuildingPad(x, z, margin = 0) {
     return buildingPads.some((p) => Math.hypot(x - p.x, z - p.z) < p.inner + margin)
-  }
-
-  function pickDryTarget(a, xMax) {
-    let x = 0
-    let z = 0
-    let attempts = 0
-    do {
-      x = (Math.random() - 0.5) * xMax * 2
-      z = (Math.random() - 0.5) * xMax * 2
-      attempts++
-    } while (
-      attempts < 60 &&
-      (inLagoon(x, z, 6) || getHeight(x, z) < SAFE_H + 0.4 || getHeight(x, z) > 9 || inBuildingPad(x, z, 1.2))
-    )
-    a.target.set(x, getHeight(x, z), z)
-  }
-
-  function findDrySpot(placed, xMax, minDist) {
-    for (let attempts = 0; attempts < 300; attempts++) {
-      const x = (Math.random() - 0.5) * xMax * 2
-      const z = (Math.random() - 0.5) * xMax * 2
-      const h = getHeight(x, z)
-      if (inLagoon(x, z, 6) || h < SAFE_H + 0.5 || h > 9) continue
-      if (placed.some((q) => Math.hypot(q.x - x, q.z - z) < minDist)) continue
-      if (occupiedSpots.some((q) => Math.hypot(q.x - x, q.z - z) < 5)) continue
-      return { x, z, h }
-    }
-    // fallback: walk outward from origin until dry
-    let x = 10
-    let z = 0
-    for (let r = 10; r < 90; r += 8) {
-      x = r
-      const h = getHeight(r, 0)
-      if (!inLagoon(r, 0, 6) && h > SAFE_H + 0.5 && h < 9) break
-    }
-    return { x, z, h: getHeight(x, z) }
-  }
-
-  function findNearDry(bx, bz, dMin, dMax) {
-    for (let k = 0; k < 60; k++) {
-      const a = Math.random() * Math.PI * 2
-      const d = dMin + Math.random() * (dMax - dMin)
-      const x = bx + Math.cos(a) * d
-      const z = bz + Math.sin(a) * d
-      const h = getHeight(x, z)
-      if (!inLagoon(x, z, 5) && h > SAFE_H + 0.4 && h < 9) return { x, z, h }
-    }
-    return null
-  }
-
-  function stepToward(a, delta, speed, minH) {
-    const dx = a.target.x - a.pos.x
-    const dz = a.target.z - a.pos.z
-    const dist = Math.hypot(dx, dz)
-    if (dist < 1.5) return false
-    let dirX = dx / dist
-    let dirZ = dz / dist
-
-    // steer around building pads: near a structure's footprint, blend in a
-    // tangential push (mostly sideways, a little outward) so the animal
-    // curves around igloos/tent/campfire instead of cutting through them.
-    // The tangent's sign is picked to lean toward the seek direction, but
-    // even head-on (agent, pad, target exactly in line) it's never zero —
-    // that's what keeps a straight approach from stalling at the pad edge.
-    for (const p of buildingPads) {
-      const avoid = p.inner + 1.6
-      const ex = a.pos.x - p.x
-      const ez = a.pos.z - p.z
-      const ed = Math.hypot(ex, ez)
-      if (ed < avoid) {
-        const ux = ed > 0.0001 ? ex / ed : 1
-        const uz = ed > 0.0001 ? ez / ed : 0
-        let tx = -uz
-        let tz = ux
-        if (tx * dx + tz * dz < 0) { tx = -tx; tz = -tz }
-        const closeness = (1 - Math.min(1, ed / avoid)) * 2.2
-        dirX += (tx * 0.85 + ux * 0.55) * closeness
-        dirZ += (tz * 0.85 + uz * 0.55) * closeness
-      }
-    }
-    const dl = Math.hypot(dirX, dirZ) || 1
-    dirX /= dl
-    dirZ /= dl
-
-    let nx = a.pos.x + dirX * speed * delta
-    let nz = a.pos.z + dirZ * speed * delta
-
-    // hard clamp: never let the step land inside a pad's flat footprint,
-    // even if the steering above couldn't fully cancel the approach
-    for (const p of buildingPads) {
-      const ex = nx - p.x
-      const ez = nz - p.z
-      const ed = Math.hypot(ex, ez)
-      if (ed < p.inner) {
-        const ux = ed > 0.0001 ? ex / ed : 1
-        const uz = ed > 0.0001 ? ez / ed : 0
-        nx = p.x + ux * p.inner
-        nz = p.z + uz * p.inner
-      }
-    }
-
-    const nh = getHeight(nx, nz)
-    if (a.pos.y >= minH && nh < minH) return false
-    a.pos.set(nx, getHeight(nx, nz), nz)
-    return true
   }
 
   function init() {
@@ -1279,233 +2285,228 @@ export function useArcticScene(containerRef) {
     const width = container.clientWidth
     const height = container.clientHeight
 
+    for (const p of CAMP_PAD_DEFS) {
+      buildingPads.push({ ...p, h: getHeight(p.x, p.z) })
+    }
+
     renderer = new THREE.WebGLRenderer({ antialias: true })
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.1
+    renderer.toneMappingExposure = 1.0
     renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.shadowMap.type = THREE.PCFShadowMap
     container.appendChild(renderer.domElement)
 
     scene = new THREE.Scene()
-    scene.background = new THREE.Color(0x060a14)
-    scene.fog = new THREE.FogExp2(0x0a1220, 0.0038)
-    camera = new THREE.PerspectiveCamera(58, width / height, 0.3, 800)
-    camera.position.set(6, 15, 62)
+    scene.background = new THREE.Color(0x040811)
+    scene.fog = new THREE.FogExp2(0x07101b, 0.0032)
+    camera = new THREE.PerspectiveCamera(width / height < 1 ? 66 : 56, width / height, 0.3, 1000)
+    camera.position.fromArray(OVERVIEW_CAM)
 
     orbit = new OrbitControls(camera, renderer.domElement)
-    orbit.target.set(0, -0.5, -8)
+    orbit.target.fromArray(OVERVIEW_TARGET)
     orbit.enableDamping = true
     orbit.dampingFactor = 0.05
-    orbit.minDistance = 10
-    orbit.maxDistance = 220
-    orbit.maxPolarAngle = Math.PI / 2.08
-    orbit.autoRotateSpeed = 0.12
-    stopCameraMove = useCameraMove(camera, orbit, 20)
+    orbit.minDistance = 6
+    orbit.maxDistance = 190
+    orbit.maxPolarAngle = Math.PI * 0.57
+    orbit.autoRotateSpeed = 0.1
+    stopCameraMove = useCameraMove(camera, orbit, 22)
 
-    // ---- lights ----
-    const moonDir = new THREE.Vector3(-0.55, 0.62, -0.56).normalize()
-    const moonLight = new THREE.DirectionalLight(0xa8c4ee, 1.15)
-    moonLight.position.copy(moonDir).multiplyScalar(120)
+    const dpr = Math.min(window.devicePixelRatio, 2)
+    composer = new EffectComposer(renderer)
+    composer.setPixelRatio(dpr)
+    composer.setSize(width, height)
+    composer.addPass(new RenderPass(scene, camera))
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.34, 0.62, 0.86)
+    composer.addPass(bloomPass)
+    composer.addPass(new OutputPass())
+
+    // ---- lighting ----
+    const moonLight = new THREE.DirectionalLight(0xa9c8ff, 1.1)
+    moonLight.position.copy(MOON_DIR).multiplyScalar(130)
     moonLight.castShadow = true
     moonLight.shadow.mapSize.set(2048, 2048)
-    moonLight.shadow.camera.left = -70
-    moonLight.shadow.camera.right = 70
-    moonLight.shadow.camera.top = 70
-    moonLight.shadow.camera.bottom = -70
+    moonLight.shadow.camera.left = -68
+    moonLight.shadow.camera.right = 68
+    moonLight.shadow.camera.top = 68
+    moonLight.shadow.camera.bottom = -68
     moonLight.shadow.camera.near = 1
-    moonLight.shadow.camera.far = 400
+    moonLight.shadow.camera.far = 340
+    moonLight.shadow.bias = -0.0005
+    moonLight.shadow.normalBias = 0.04
     scene.add(moonLight)
-    scene.add(new THREE.AmbientLight(0x22334a, 0.7))
-    scene.add(new THREE.HemisphereLight(0x1e4a44, 0x7a8898, 0.55))
+    const auroraLight = new THREE.DirectionalLight(0x3cffb4, 0.16)
+    auroraLight.position.set(0, 70, -90)
+    scene.add(auroraLight)
+    scene.add(new THREE.AmbientLight(0x22334a, 0.4))
+    scene.add(new THREE.HemisphereLight(0x35626c, 0x6a7888, 0.42))
 
-    // ---- moon (cratered disc + glow) + stars ----
+    // ---- shared textures ----
+    const glowTex = makeRadialTexture(128, [
+      [0, 'rgba(255,255,255,1)'],
+      [0.38, 'rgba(255,205,140,0.72)'],
+      [1, 'rgba(255,140,60,0)']
+    ])
+    const snowDotTex = makeRadialTexture(32, [
+      [0, 'rgba(255,255,255,1)'],
+      [0.55, 'rgba(255,255,255,0.6)'],
+      [1, 'rgba(255,255,255,0)']
+    ])
+    const blobTex = makeRadialTexture(128, [
+      [0, 'rgba(255,255,255,0.8)'],
+      [0.5, 'rgba(255,255,255,0.28)'],
+      [1, 'rgba(255,255,255,0)']
+    ])
+    smokeTex = makeRadialTexture(64, [
+      [0, 'rgba(205,215,228,0.6)'],
+      [0.55, 'rgba(180,196,214,0.25)'],
+      [1, 'rgba(180,196,214,0)']
+    ])
+    mistTex = makeRadialTexture(128, [
+      [0, 'rgba(215,235,250,0.45)'],
+      [0.55, 'rgba(190,220,240,0.18)'],
+      [1, 'rgba(190,220,240,0)']
+    ])
     const moonGlowTex = makeRadialTexture(128, [
       [0, 'rgba(255,255,255,1)'],
-      [0.55, 'rgba(220,232,255,0.9)'],
-      [0.7, 'rgba(180,200,240,0.25)'],
-      [1, 'rgba(160,180,230,0)']
+      [0.5, 'rgba(220,234,255,0.85)'],
+      [0.72, 'rgba(170,200,245,0.24)'],
+      [1, 'rgba(150,180,235,0)']
     ])
     const moonDiscTex = makeMoonTexture()
-    texAssets.push(moonGlowTex, moonDiscTex)
+    const haloRingTex = makeHaloTexture()
+    texAssets.push(glowTex, snowDotTex, blobTex, smokeTex, mistTex, moonGlowTex, moonDiscTex, haloRingTex)
+
+    // ---- sky dome + stars + moon ----
+    skyDomeMat = new THREE.ShaderMaterial({
+      vertexShader: SKY_VERT,
+      fragmentShader: SKY_FRAG,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false
+    })
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(520, 32, 16), skyDomeMat)
+    skyDome.renderOrder = -10
+    skyDome.frustumCulled = false
+    scene.add(skyDome)
+
     {
-      const moonGlow = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: moonGlowTex, transparent: true, opacity: 0.8,
-        blending: THREE.AdditiveBlending, depthWrite: false
-      }))
-      moonGlow.position.copy(moonDir).multiplyScalar(480)
-      moonGlow.scale.setScalar(44)
-      scene.add(moonGlow)
-      const moonDisc = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: moonDiscTex, transparent: true, depthWrite: false
-      }))
-      moonDisc.position.copy(moonDir).multiplyScalar(479)
-      moonDisc.scale.setScalar(26)
-      scene.add(moonDisc)
-    }
-    {
-      const count = 3000
+      const count = 1500
       const pos = new Float32Array(count * 3)
+      const col = new Float32Array(count * 3)
+      const size = new Float32Array(count)
+      const phase = new Float32Array(count)
+      const palette = [
+        [0.62, 0.78, 1.0],
+        [0.82, 0.9, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 0.9, 0.76],
+        [1.0, 0.72, 0.55]
+      ]
+      const v = new THREE.Vector3()
       for (let i = 0; i < count; i++) {
-        const v = new THREE.Vector3().randomDirection()
-        if (v.y < -0.05) v.y = -v.y
-        v.multiplyScalar(300 + Math.random() * 200)
+        v.randomDirection()
+        if (v.y < 0.03) { v.y = Math.abs(v.y) * 0.35; v.normalize() }
+        v.multiplyScalar(370 + Math.random() * 125)
         pos[i * 3] = v.x
         pos[i * 3 + 1] = v.y
         pos[i * 3 + 2] = v.z
+        const c = palette[Math.floor(Math.random() * palette.length)]
+        const rare = Math.random() < 0.07
+        const b = (0.55 + Math.random() * 0.8) * (rare ? 1.7 : 1)
+        col[i * 3] = c[0] * b
+        col[i * 3 + 1] = c[1] * b
+        col[i * 3 + 2] = c[2] * b
+        size[i] = 1.0 + Math.pow(Math.random(), 2.4) * 3.4 + (rare ? 1.2 : 0)
+        phase[i] = Math.random() * 10
       }
       const geo = new THREE.BufferGeometry()
       geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-      const mat = new THREE.PointsMaterial({
-        color: 0xffffff, size: 0.7, transparent: true, opacity: 0.85,
-        blending: THREE.AdditiveBlending, depthWrite: false
+      geo.setAttribute('aColor', new THREE.BufferAttribute(col, 3))
+      geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1))
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1))
+      starSkyMat = new THREE.ShaderMaterial({
+        vertexShader: STAR_VERT,
+        fragmentShader: STAR_FRAG,
+        uniforms: { uTime: { value: 0 }, uPixelRatio: { value: dpr } },
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false
       })
-      scene.add(new THREE.Points(geo, mat))
+      const points = new THREE.Points(geo, starSkyMat)
+      points.frustumCulled = false
+      points.renderOrder = -5
+      scene.add(points)
     }
 
-    // ---- structures: igloos, tent, campfire, sled ----
     {
-      const iglooTex = makeIglooTexture()
-      const tentTex = makeTentTexture()
-      const woodTex = makeWoodTexture()
-      texAssets.push(iglooTex, tentTex, woodTex)
-      const iglooMat = new THREE.MeshStandardMaterial({ map: iglooTex, roughness: 0.6 })
-      const doorMat = new THREE.MeshStandardMaterial({ color: 0x0e1620, roughness: 1 })
-      const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.8 })
-
-      // igloos near the shore, doors facing the lagoon
-      const igloo1Pos = findDrySpot([], 42, 0)
-      occupiedSpots.push(igloo1Pos)
-      buildingPads.push({ x: igloo1Pos.x, z: igloo1Pos.z, h: igloo1Pos.h, inner: 2.9, outer: 5.2 })
-      const igloo1 = buildIgloo(iglooMat, doorMat)
-      igloo1.position.set(igloo1Pos.x, igloo1Pos.h - 0.1, igloo1Pos.z)
-      igloo1.rotation.y = Math.atan2(-igloo1Pos.x, -igloo1Pos.z)
-      igloo1.scale.setScalar(1.3)
-      scene.add(igloo1)
-
-      const igloo2Pos = findDrySpot([igloo1Pos], 48, 18)
-      occupiedSpots.push(igloo2Pos)
-      buildingPads.push({ x: igloo2Pos.x, z: igloo2Pos.z, h: igloo2Pos.h, inner: 2.4, outer: 4.4 })
-      const igloo2 = buildIgloo(iglooMat, doorMat)
-      igloo2.position.set(igloo2Pos.x, igloo2Pos.h - 0.1, igloo2Pos.z)
-      igloo2.rotation.y = Math.atan2(-igloo2Pos.x, -igloo2Pos.z) + 0.4
-      igloo2.scale.setScalar(1.05)
-      scene.add(igloo2)
-
-      // tent near igloo 1
-      const tentPos = findNearDry(igloo1Pos.x, igloo1Pos.z, 5, 7)
-      if (tentPos) {
-        occupiedSpots.push(tentPos)
-        buildingPads.push({ x: tentPos.x, z: tentPos.z, h: tentPos.h, inner: 1.8, outer: 3.6 })
-        const tent = buildTent(new THREE.MeshStandardMaterial({ map: tentTex, roughness: 0.85 }), doorMat)
-        tent.position.set(tentPos.x, tentPos.h - 0.05, tentPos.z)
-        tent.rotation.y = Math.atan2(-tentPos.x, -tentPos.z)
-        scene.add(tent)
-      }
-
-      // campfire
-      const campPos = findNearDry(igloo1Pos.x, igloo1Pos.z, 3.5, 5.5)
-        || { x: igloo1Pos.x + 4, z: igloo1Pos.z, h: igloo1Pos.h }
-      occupiedSpots.push(campPos)
-      buildingPads.push({ x: campPos.x, z: campPos.z, h: campPos.h, inner: 1.0, outer: 2.2 })
-      const stoneMat = new THREE.MeshStandardMaterial({ color: 0x3c4450, roughness: 0.95, flatShading: true })
-      for (let i = 0; i < 6; i++) {
-        const a = (i / 6) * Math.PI * 2
-        const st = new THREE.Mesh(new THREE.DodecahedronGeometry(0.14 + Math.random() * 0.07, 0), stoneMat)
-        st.position.set(campPos.x + Math.cos(a) * 0.45, campPos.h + 0.08, campPos.z + Math.sin(a) * 0.45)
-        scene.add(st)
-      }
-      for (let i = 0; i < 3; i++) {
-        const log = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.7, 6), woodMat)
-        log.rotation.z = Math.PI / 2
-        log.rotation.y = (i / 3) * Math.PI + 0.3
-        log.position.set(campPos.x, campPos.h + 0.1, campPos.z)
-        scene.add(log)
-      }
-      const flameGeo = new THREE.ConeGeometry(0.11, 0.4, 6)
-      flameGeo.translate(0, 0.2, 0)
-      for (let i = 0; i < 3; i++) {
-        const fmat = new THREE.MeshBasicMaterial({
-          color: i === 0 ? 0xffaa33 : 0xff6622,
-          transparent: true, opacity: 0.85,
-          blending: THREE.AdditiveBlending, depthWrite: false
-        })
-        const f = new THREE.Mesh(flameGeo, fmat)
-        f.position.set(campPos.x + (Math.random() - 0.5) * 0.16, campPos.h + 0.12, campPos.z + (Math.random() - 0.5) * 0.16)
-        scene.add(f)
-        flames.push(f)
-      }
-      fireLight = new THREE.PointLight(0xff7733, 8, 20, 2)
-      fireLight.position.set(campPos.x, campPos.h + 0.7, campPos.z)
-      scene.add(fireLight)
-      const smokeTex = makeRadialTexture(64, [
-        [0, 'rgba(190,205,220,0.5)'],
-        [1, 'rgba(190,205,220,0)']
-      ])
-      texAssets.push(smokeTex)
-      for (let i = 0; i < 3; i++) {
-        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: smokeTex, transparent: true, opacity: 0.25, depthWrite: false }))
-        sp.position.set(campPos.x, campPos.h + 1.2, campPos.z)
-        scene.add(sp)
-        smokes.push({ sprite: sp, baseX: campPos.x, baseY: campPos.h + 0.9, phase: i / 3 })
-      }
-
-      // sled
-      const sledPos = findNearDry(campPos.x, campPos.z, 3, 5)
-      if (sledPos) {
-        buildingPads.push({ x: sledPos.x, z: sledPos.z, h: sledPos.h, inner: 1.5, outer: 2.8 })
-        const sled = buildSled(woodMat)
-        sled.position.set(sledPos.x, sledPos.h, sledPos.z)
-        sled.rotation.y = -0.7
-        scene.add(sled)
-      }
-
-      // driftwood near the shore
-      const driftMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0x9aa0a6, roughness: 0.9 })
-      for (let i = 0; i < 3; i++) {
-        const p = findNearDry(0, 0, 55, 66)
-        if (!p) break
-        const log = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.13, 1.8, 6), driftMat)
-        log.rotation.z = Math.PI / 2
-        log.rotation.y = Math.random() * Math.PI
-        log.position.set(p.x, p.h + 0.06, p.z)
-        scene.add(log)
-      }
+      const base = MOON_DIR.clone().multiplyScalar(420)
+      const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: haloRingTex, color: 0xcfe2ff, transparent: true, opacity: 0.55,
+        blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+      }))
+      halo.position.copy(base).multiplyScalar(1.006)
+      halo.scale.setScalar(108)
+      halo.renderOrder = 1
+      const moonGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: moonGlowTex, transparent: true, opacity: 0.82,
+        blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+        color: new THREE.Color().setRGB(1.15, 1.32, 1.75)
+      }))
+      moonGlow.position.copy(base).multiplyScalar(0.999)
+      moonGlow.scale.setScalar(46)
+      moonGlow.renderOrder = 2
+      const moonDisc = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: moonDiscTex, transparent: true, depthWrite: false, fog: false
+      }))
+      moonDisc.position.copy(base)
+      moonDisc.scale.setScalar(24)
+      moonDisc.renderOrder = 3
+      scene.add(halo, moonGlow, moonDisc)
     }
 
-    // ---- terrain (vertex colors + snow surface texture) ----
+    for (let i = 0; i < 2; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: glowTex, color: new THREE.Color().setRGB(1.25, 1.45, 2.0),
+        transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+      })
+      const sprite = new THREE.Sprite(mat)
+      sprite.visible = false
+      scene.add(sprite)
+      shootingStars.push({ sprite, mat, life: 0, max: 1, vel: new THREE.Vector3(), active: false })
+    }
+
+    // ---- terrain ----
     {
-      const snowTex = makeSnowGroundTexture(46)
+      const snowTex = makeSnowGroundTexture(48)
       texAssets.push(snowTex)
-      const size = 240
-      const segs = 190
-      const geo = new THREE.PlaneGeometry(size, size, segs, segs)
+      const geo = new THREE.PlaneGeometry(260, 260, 200, 200)
       geo.rotateX(-Math.PI / 2)
       const pos = geo.attributes.position
       const colors = new Float32Array(pos.count * 3)
       const c = new THREE.Color()
-      const snowLow = new THREE.Color(0xc4d4e4)
-      const snowHigh = new THREE.Color(0xf4f9fd)
-      const bedIce = new THREE.Color(0x6aa8cc)
-      const shoreIce = new THREE.Color(0xbfe0f2)
-      const rock = new THREE.Color(0x4d5866)
+      const snowLow = new THREE.Color(0xb7c9db)
+      const snowHigh = new THREE.Color(0xf2f8ff)
+      const bedIce = new THREE.Color(0x224966)
+      const shoreIce = new THREE.Color(0x98c2dc)
+      const rock = new THREE.Color(0x3d4856)
       for (let i = 0; i < pos.count; i++) {
         const x = pos.getX(i)
         const z = pos.getZ(i)
-        const h = applyBuildingPads(x, z, getHeight(x, z), buildingPads)
+        const h = getGround(x, z)
         pos.setY(i, h)
         if (h < WATER_Y - 0.4) {
           c.copy(bedIce)
         } else if (h < WATER_Y + 0.5) {
-          c.copy(shoreIce).lerp(snowLow, THREE.MathUtils.smoothstep(h, WATER_Y - 0.4, WATER_Y + 0.5))
+          c.copy(shoreIce).lerp(snowLow, sstepJS(WATER_Y - 0.4, WATER_Y + 0.5, h))
         } else {
-          c.copy(snowLow).lerp(snowHigh, THREE.MathUtils.clamp(h / 14, 0, 1))
+          c.copy(snowLow).lerp(snowHigh, THREE.MathUtils.clamp((h + 1.5) / 17, 0, 1))
           const n = Math.sin(x * 0.31 + 1.7) * Math.cos(z * 0.27 - 0.8) + Math.sin(x * 0.13 - z * 0.17) * 0.5
-          if (n > 0.78 && h > 2.2) {
-            c.lerp(rock, THREE.MathUtils.clamp((n - 0.78) * 3, 0, 0.8))
-          }
-          c.offsetHSL(0, 0, (Math.sin(x * 1.3 + z * 1.1) * 0.5 + 0.5) * 0.035 - 0.017)
+          if (n > 0.66 && h > 5.5) c.lerp(rock, THREE.MathUtils.clamp((n - 0.66) * 2.8, 0, 0.8))
+          c.offsetHSL(0, 0, (Math.sin(x * 1.3 + z * 1.1) * 0.5 + 0.5) * 0.03 - 0.015)
         }
         colors[i * 3] = c.r
         colors[i * 3 + 1] = c.g
@@ -1514,67 +2515,166 @@ export function useArcticScene(containerRef) {
       geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
       geo.computeVertexNormals()
       const terrain = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-        vertexColors: true, roughness: 0.9, metalness: 0.02,
-        map: snowTex, bumpMap: snowTex, bumpScale: 0.04
+        vertexColors: true, roughness: 0.92, metalness: 0.02,
+        map: snowTex, bumpMap: snowTex, bumpScale: 0.035
       }))
       terrain.receiveShadow = true
       scene.add(terrain)
     }
 
-    // ---- glacial water (moon + aurora reflections) ----
+    // ---- fjord water ----
     waterMat = new THREE.ShaderMaterial({
       vertexShader: WATER_VERT,
       fragmentShader: WATER_FRAG,
       uniforms: {
         uTime: { value: 0 },
-        uDeep: { value: new THREE.Color(0x0a2233) },
-        uMoonDir: { value: moonDir },
-        uAuroraDir: { value: new THREE.Vector3(0, 0.27, -1).normalize() }
+        uDeep: { value: new THREE.Color(0x040f18) },
+        uMoonDir: { value: MOON_DIR },
+        uAuroraDir: { value: new THREE.Vector3(0, 0.34, -1).normalize() }
       },
       transparent: true,
       side: THREE.DoubleSide,
       depthWrite: false
     })
     {
-      const geo = new THREE.PlaneGeometry(150, 220, 48, 64)
+      const geo = new THREE.PlaneGeometry(190, 200, 58, 70)
       geo.rotateX(-Math.PI / 2)
       const water = new THREE.Mesh(geo, waterMat)
-      water.position.y = WATER_Y
+      water.position.set(0, WATER_Y, 24)
       scene.add(water)
     }
 
-    // ---- icebergs (textured, with submerged ghost) ----
+    // ---- pack-ice sheets on both sides of the open lead ----
+    {
+      const packTex = makePackIceTexture()
+      texAssets.push(packTex)
+      const packMat = new THREE.MeshStandardMaterial({
+        map: packTex, bumpMap: packTex, bumpScale: 0.03,
+        color: 0xc8dbe8, roughness: 0.52, metalness: 0.04,
+        emissive: 0x06131f, emissiveIntensity: 0.2, side: THREE.DoubleSide
+      })
+      for (const side of [1, -1]) {
+        const steps = 112
+        const pos = []
+        const uv = []
+        const idx = []
+        for (let i = 0; i <= steps; i++) {
+          const z = FJORD_MIN_Z + (i / steps) * (FJORD_MAX_Z - FJORD_MIN_Z)
+          const cx = fjordCenterX(z)
+          const edgeX = cx + side * (leadHalfWidth(z) + Math.sin(z * 0.62 + side) * 0.35 + Math.sin(z * 0.21) * 0.55)
+          const maxD = fjordHalfWidth(z) + 14
+          let d = 0.9
+          for (; d < maxD; d += 0.4) {
+            if (getHeight(edgeX + side * d, z) > WATER_Y + 0.02) break
+          }
+          const shoreX = edgeX + side * (d + 0.4)
+          pos.push(edgeX, WATER_Y + 0.045 + Math.sin(z * 0.7 + side) * 0.025, z, shoreX, WATER_Y + 0.05, z)
+          const w = Math.max(0.3, Math.abs(shoreX - edgeX))
+          uv.push(0, z * 0.055, w * 0.09, z * 0.055)
+          if (i < steps) {
+            const a = i * 2, b = a + 1, cc = a + 2, dd = a + 3
+            if (side > 0) idx.push(a, cc, b, b, cc, dd)
+            else idx.push(a, b, cc, b, dd, cc)
+          }
+        }
+        const geo = new THREE.BufferGeometry()
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+        geo.setIndex(idx)
+        geo.computeVertexNormals()
+        const sheet = new THREE.Mesh(geo, packMat)
+        sheet.receiveShadow = true
+        scene.add(sheet)
+      }
+    }
+
+    // ---- drifting brash ice chunks along the lead edges ----
+    {
+      const packTex = makePackIceTexture()
+      texAssets.push(packTex)
+      const mat = new THREE.MeshStandardMaterial({ map: packTex, color: 0xedf6fc, roughness: 0.45, flatShading: true })
+      const geo = new THREE.CylinderGeometry(1, 1.04, 0.34, 7)
+      const N = 56
+      floeIM = new THREE.InstancedMesh(geo, mat, N)
+      floeDummy = new THREE.Object3D()
+      let placed = 0
+      for (let i = 0; i < N; i++) {
+        const z = FJORD_MIN_Z + 3 + Math.random() * (FJORD_MAX_Z - FJORD_MIN_Z - 6)
+        const side = Math.random() < 0.5 ? 1 : -1
+        const off = leadHalfWidth(z) - 0.25 + Math.random() * 1.7
+        const x = fjordCenterX(z) + side * off
+        const s = 0.45 + Math.pow(Math.random(), 1.4) * 1.35
+        const sx = s * (0.78 + Math.random() * 0.55)
+        const sy = 0.75 + Math.random() * 0.55
+        const sz = s * (0.82 + Math.random() * 0.4)
+        const rot = Math.random() * Math.PI * 2
+        floatingIce.push({ x, z, baseX: x, sx, sy, sz, rot, phase: Math.random() * Math.PI * 2 })
+        floeDummy.position.set(x, floeBaseY + (Math.random() - 0.5) * 0.04, z)
+        floeDummy.rotation.set(0, rot, 0)
+        floeDummy.scale.set(sx, sy, sz)
+        floeDummy.updateMatrix()
+        floeIM.setMatrixAt(placed++, floeDummy.matrix)
+      }
+      floeIM.count = placed
+      floeIM.instanceMatrix.needsUpdate = true
+      scene.add(floeIM)
+    }
+
+    // ---- seal floe (a flat pan of ice near camp) ----
+    {
+      const packTex = makePackIceTexture()
+      texAssets.push(packTex)
+      const floeMat = new THREE.MeshStandardMaterial({
+        map: packTex, bumpMap: packTex, bumpScale: 0.03,
+        color: 0xe9f4fb, roughness: 0.42, flatShading: true
+      })
+      sealFloeGroup = new THREE.Group()
+      sealFloeGroup.position.set(14.8, sealFloeBaseY, 18.2)
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(4.1, 4.7, 0.56, 15), floeMat)
+      base.castShadow = true
+      base.receiveShadow = true
+      sealFloeGroup.add(base)
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(3.75, 3.95, 0.14, 18), new THREE.MeshStandardMaterial({
+        color: 0xf0f7fd, roughness: 0.88
+      }))
+      cap.position.y = 0.33
+      cap.receiveShadow = true
+      sealFloeGroup.add(cap)
+      scene.add(sealFloeGroup)
+      const sealLight = new THREE.PointLight(0xa9d8ff, 10, 20, 2)
+      sealLight.position.set(16.6, sealFloeBaseY + 3.4, 21.0)
+      scene.add(sealLight)
+    }
+
+    // ---- icebergs ----
     {
       const iceTex = makeIceTexture()
       texAssets.push(iceTex)
       const iceMat = new THREE.MeshPhysicalMaterial({
-        map: iceTex, color: 0xd8effa, roughness: 0.22, metalness: 0,
+        map: iceTex, color: 0xd6eefb, roughness: 0.22, metalness: 0,
         transparent: true, opacity: 0.92,
-        clearcoat: 0.6, clearcoatRoughness: 0.3,
-        emissive: 0x1a4a6a, emissiveIntensity: 0.3,
-        flatShading: true
+        clearcoat: 0.65, clearcoatRoughness: 0.28,
+        emissive: 0x1b4d6c, emissiveIntensity: 0.34, flatShading: true
       })
       const ghostMat = new THREE.MeshBasicMaterial({
-        color: 0x2a6a9a, transparent: true, opacity: 0.16, depthWrite: false,
-        side: THREE.DoubleSide
+        color: 0x2a6a9a, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide
       })
-      for (let i = 0; i < 9; i++) {
-        const a = Math.random() * Math.PI * 2
-        const r = 0.25 + Math.random() * 0.55
-        const x = Math.cos(a) * LG_RX * 0.78 * Math.sqrt(r)
-        const z = Math.sin(a) * LG_RZ * 0.78 * Math.sqrt(r)
-        const size = 1.6 + Math.random() * 3.2
-        const geo = new THREE.IcosahedronGeometry(size, 1)
+      const defs = [
+        [-13.5, -12, 3.3], [-14.8, -33, 2.9], [11.2, 2.0, 2.4],
+        [14.2, 31.8, 2.3], [12.8, 47.5, 2.8], [-3.6, 25.5, 2.3], [9.0, 68.0, 2.6]
+      ]
+      for (const [x, z, size] of defs) {
+        const geo = new THREE.IcosahedronGeometry(size, 2)
         const p = geo.attributes.position
         for (let j = 0; j < p.count; j++) {
           const px = p.getX(j), py = p.getY(j), pz = p.getZ(j)
-          const s = 1 + 0.3 * Math.sin(px * 1.7 + py * 2.3) * Math.cos(pz * 2.1)
-          p.setXYZ(j, px * s, py * s * 0.75, pz * s)
+          const s = 1 + 0.26 * Math.sin(px * 0.9 + py * 1.3) * Math.cos(pz * 1.1) + 0.12 * Math.sin(py * 2.1 + px * 0.5)
+          p.setXYZ(j, px * s, py * s * 0.78, pz * s)
         }
         geo.computeVertexNormals()
         const ice = new THREE.Mesh(geo, iceMat)
-        ice.position.set(x, WATER_Y + size * 0.28, z)
-        ice.rotation.set(Math.random() * 0.4, Math.random() * Math.PI, Math.random() * 0.4)
+        ice.position.set(x, WATER_Y + size * 0.3, z)
+        ice.rotation.set(Math.random() * 0.35, Math.random() * Math.PI, Math.random() * 0.35)
         ice.castShadow = true
         scene.add(ice)
         const ghost = new THREE.Mesh(geo, ghostMat)
@@ -1584,95 +2684,65 @@ export function useArcticScene(containerRef) {
         ghost.rotation.copy(ice.rotation)
         scene.add(ghost)
         icebergs.push({
-          mesh: ice,
-          ghost,
-          ghostBaseY: ghost.position.y,
-          baseY: ice.position.y,
-          phase: Math.random() * Math.PI * 2,
-          bobAmp: 0.15 + Math.random() * 0.25,
-          rotSp: (Math.random() - 0.5) * 0.06
+          mesh: ice, ghost, baseY: ice.position.y, ghostBaseY: ghost.position.y,
+          phase: Math.random() * Math.PI * 2, bobAmp: 0.12 + Math.random() * 0.2,
+          rotSp: (Math.random() - 0.5) * 0.045
         })
       }
     }
 
-    // ---- pack ice near shore ----
+    // ---- glacier arch (hero landmark at the head of the fjord) ----
     {
-      const packTex = makePackIceTexture()
-      texAssets.push(packTex)
-      const packMat = new THREE.MeshStandardMaterial({
-        map: packTex, color: 0xf2f8fc, roughness: 0.5, flatShading: true
+      const glacierTex = makeGlacierTexture()
+      const caveTex = makeCaveTexture()
+      texAssets.push(glacierTex, caveTex)
+      const iceMat = new THREE.MeshPhysicalMaterial({
+        map: glacierTex, bumpMap: glacierTex, bumpScale: 0.045,
+        color: 0xa9e0f5, roughness: 0.17, metalness: 0.02,
+        clearcoat: 0.8, clearcoatRoughness: 0.2,
+        transparent: true, opacity: 0.94,
+        emissive: 0x8fd2ee, emissiveMap: glacierTex, emissiveIntensity: 0.85
       })
-      for (let i = 0; i < 8; i++) {
-        const a = Math.random() * Math.PI * 2
-        const r = Math.sqrt(0.62 + Math.random() * 0.3)
-        const x = Math.cos(a) * LG_RX * r
-        const z = Math.sin(a) * LG_RZ * r
-        const size = 2.5 + Math.random() * 4
-        const geo = new THREE.CylinderGeometry(size * 0.9, size, 0.4, 7)
-        const ice = new THREE.Mesh(geo, packMat)
-        ice.position.set(x, WATER_Y + 0.05, z)
-        ice.rotation.y = Math.random() * Math.PI
-        scene.add(ice)
-        packIce.push({ mesh: ice, phase: Math.random() * Math.PI * 2 })
+      const iceDeepMat = new THREE.MeshPhysicalMaterial({
+        color: 0x5aa9cc, roughness: 0.28, metalness: 0.02,
+        transparent: true, opacity: 0.93, clearcoat: 0.6,
+        emissive: 0x276f92, emissiveIntensity: 0.55, flatShading: true
+      })
+      const icicleMat = new THREE.MeshPhysicalMaterial({
+        color: 0xcdf4ff, roughness: 0.08, metalness: 0,
+        transparent: true, opacity: 0.84, clearcoat: 1,
+        emissive: 0x1a5c7a, emissiveIntensity: 0.62
+      })
+      const caveMat = new THREE.MeshBasicMaterial({
+        map: caveTex, color: new THREE.Color().setRGB(1.75, 2.0, 2.25)
+      })
+      const arch = buildGlacierArch(iceMat, iceDeepMat, icicleMat, caveMat)
+      const archX = fjordCenterX(GLACIER_Z)
+      arch.group.position.set(archX, WATER_Y, GLACIER_Z)
+      scene.add(arch.group)
+      caveLight = new THREE.PointLight(0x56e4ff, 24, 36, 2)
+      caveLight.position.set(archX, WATER_Y + 4.8, GLACIER_Z - 2.2)
+      scene.add(caveLight)
+      glacierPose = {
+        target: new THREE.Vector3(archX, WATER_Y + 6.2, GLACIER_Z),
+        offset: new THREE.Vector3(8.2, 5.2, 34)
       }
     }
 
-    // ---- jagged shore ice fringe ----
-    {
-      const fringeTex = makePackIceTexture()
-      texAssets.push(fringeTex)
-      const N = 150
-      const dummy = new THREE.Object3D()
-      const fGeo = new THREE.CylinderGeometry(1, 1.06, 0.32, 6)
-      const fp = fGeo.attributes.position
-      for (let i = 0; i < fp.count; i++) {
-        const x = fp.getX(i), y = fp.getY(i), z = fp.getZ(i)
-        const s = 0.8 + 0.4 * Math.sin(x * 5.1 + z * 3.7) * Math.cos(z * 4.3 - x * 2.1)
-        fp.setXYZ(i, x * s, y, z * s)
-      }
-      fGeo.computeVertexNormals()
-      const im = new THREE.InstancedMesh(
-        fGeo,
-        new THREE.MeshStandardMaterial({ map: fringeTex, color: 0xf4fafd, roughness: 0.45, flatShading: true }),
-        N
-      )
-      let placed = 0
-      for (let i = 0; i < N; i++) {
-        const a = (i / N) * Math.PI * 2 + (Math.random() - 0.5) * 0.05
-        let rw = 1.1
-        for (let r = 0.55; r < 1.9; r += 0.02) {
-          if (getHeight(Math.cos(a) * LG_RX * r, Math.sin(a) * LG_RZ * r) > WATER_Y) {
-            rw = r
-            break
-          }
-        }
-        const x = Math.cos(a) * LG_RX * rw
-        const z = Math.sin(a) * LG_RZ * rw
-        const s = 0.9 + Math.random() * 2.2
-        dummy.position.set(x + (Math.random() - 0.5) * 1.2, WATER_Y + 0.06, z + (Math.random() - 0.5) * 1.2)
-        dummy.rotation.set(0, Math.random() * Math.PI * 2, 0)
-        dummy.scale.set(s * (0.8 + Math.random() * 0.6), 1, s)
-        dummy.updateMatrix()
-        im.setMatrixAt(placed++, dummy.matrix)
-      }
-      im.count = placed
-      im.instanceMatrix.needsUpdate = true
-      scene.add(im)
-    }
-
-    // ---- aurora (3 ribbons) ----
+    // ---- aurora ribbons ----
     {
       auroraGroup = new THREE.Group()
-      const makeRibbon = (radius, yBase, hgt, arc, intensity) => {
-        const segU = 72
-        const segV = 10
+      const group = auroraGroup
+      const makeRibbon = (radius, yBase, hgt, arc, intensity, colors, phase = 0) => {
+        const segU = 84
+        const segV = 12
         const pos = new Float32Array((segU + 1) * (segV + 1) * 3)
         const uv = new Float32Array((segU + 1) * (segV + 1) * 2)
         const idx = []
         for (let ui = 0; ui <= segU; ui++) {
           const u = ui / segU
           const th = Math.PI + (-arc / 2 + arc * u)
-          const R = radius + Math.sin(th * 3.1) * 7
+          const R = radius + Math.sin(th * 3.1 + phase) * 7
           for (let vi = 0; vi <= segV; vi++) {
             const v = vi / segV
             const k = ui * (segV + 1) + vi
@@ -1697,70 +2767,461 @@ export function useArcticScene(containerRef) {
         const mat = new THREE.ShaderMaterial({
           vertexShader: AURORA_VERT,
           fragmentShader: AURORA_FRAG,
-          uniforms: { uTime: { value: 0 }, uIntensity: { value: intensity } },
+          uniforms: {
+            uTime: { value: 0 },
+            uIntensity: { value: intensity },
+            uColorA: { value: new THREE.Color().setRGB(...colors[0]) },
+            uColorB: { value: new THREE.Color().setRGB(...colors[1]) },
+            uColorC: { value: new THREE.Color().setRGB(...colors[2]) }
+          },
           transparent: true,
           side: THREE.DoubleSide,
           blending: THREE.AdditiveBlending,
           depthWrite: false
         })
-        return new THREE.Mesh(geo, mat)
+        auroraMats.push(mat)
+        group.add(new THREE.Mesh(geo, mat))
       }
-      const ribbons = [
-        makeRibbon(165, 28, 44, 2.4, 1.0),
-        makeRibbon(198, 40, 58, 3.1, 0.8),
-        makeRibbon(235, 52, 74, 3.8, 0.6)
-      ]
-      for (const r of ribbons) auroraGroup.add(r)
-      scene.add(auroraGroup)
+      const green = [0.1, 1.3, 0.52]
+      const teal = [0.14, 1.1, 0.92]
+      const violet = [0.62, 0.24, 1.18]
+      const lime = [0.42, 1.25, 0.4]
+      makeRibbon(100, 12, 36, 1.9, 1.05, [green, teal, violet], 0.2)
+      makeRibbon(120, 16, 50, 2.4, 0.95, [teal, green, violet], 1.1)
+      makeRibbon(142, 21, 62, 2.9, 0.82, [lime, teal, violet], 2.2)
+      makeRibbon(168, 28, 74, 3.3, 0.64, [violet, teal, [0.18, 0.32, 0.95]], 0.7)
+      makeRibbon(84, 9, 27, 1.5, 0.7, [lime, green, teal], 1.8)
+      scene.add(group)
     }
 
-    // ---- snowy pines (merged branchy geometry, 3 variants, instanced) ----
+
+    // ---- camp structures ----
+    const cabinPad = buildingPads.find((p) => p.name === 'cabin')
+    const domePad = buildingPads.find((p) => p.name === 'dome')
+    const firePad = buildingPads.find((p) => p.name === 'fire')
+    const iglooPad = buildingPads.find((p) => p.name === 'igloo')
+    const tentPad = buildingPads.find((p) => p.name === 'tent')
+    const snowPad = buildingPads.find((p) => p.name === 'snowmobile')
+    const mastPad = buildingPads.find((p) => p.name === 'mast')
+
+    const woodTex = makeWoodTexture()
+    const iglooTex = makeIglooTexture()
+    const tentTex = makeTentTexture()
+    const logTex = makeLogCabinTexture()
+    const windowTex = makeWindowGlowTexture()
+    const packPieceTex = makePackIceTexture()
+    texAssets.push(woodTex, iglooTex, tentTex, logTex, windowTex, packPieceTex)
+
+    const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.86 })
+    const roofMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0x5c4130, roughness: 0.85 })
+    const logMat = new THREE.MeshStandardMaterial({ map: logTex, bumpMap: logTex, bumpScale: 0.03, roughness: 0.82 })
+    const logEndMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xc39666, roughness: 0.85 })
+    const snowMat = new THREE.MeshStandardMaterial({ color: 0xeef6fd, roughness: 0.88, metalness: 0.02 })
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x56616e, roughness: 0.95, flatShading: true })
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x687684, roughness: 0.35, metalness: 0.75 })
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1c2229, roughness: 0.7, metalness: 0.2 })
+    const windowMat = new THREE.MeshStandardMaterial({
+      map: windowTex, emissiveMap: windowTex, emissive: 0xffffff, emissiveIntensity: 1.35,
+      roughness: 0.35, metalness: 0.1
+    })
+    const cabinDoorMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0x5a3822, roughness: 0.9 })
+    const lanternMat = new THREE.MeshStandardMaterial({ color: 0x3a2410, emissive: 0xffb04a, emissiveIntensity: 2.2, roughness: 0.4 })
+    const paintMat = new THREE.MeshStandardMaterial({ color: 0xb5462c, roughness: 0.42, metalness: 0.35 })
+    const headlightMat = new THREE.MeshStandardMaterial({ color: 0x2a2414, emissive: 0xfff0c2, emissiveIntensity: 3.4 })
+    const cabinIcicleMat = new THREE.MeshPhysicalMaterial({
+      color: 0xcdf4ff, roughness: 0.08, metalness: 0,
+      transparent: true, opacity: 0.84, clearcoat: 1,
+      emissive: 0x1a5c7a, emissiveIntensity: 0.55
+    })
+
+    cabin = buildCabin({
+      log: logMat, logEnd: logEndMat, roof: roofMat, snow: snowMat, stone: stoneMat,
+      window: windowMat, door: cabinDoorMat, ice: cabinIcicleMat, metal: metalMat, lantern: lanternMat
+    })
+    cabin.group.position.set(cabinPad.x, cabinPad.h - 0.06, cabinPad.z)
+    cabin.group.rotation.y = -1.15
+    scene.add(cabin.group)
+
+    for (let i = 0; i < 5; i++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: smokeTex, transparent: true, opacity: 0.24, depthWrite: false, color: 0x9aa7b4
+      }))
+      sp.position.copy(cabin.chimneyTop)
+      cabin.group.add(sp)
+      smokes.push({
+        sprite: sp, base: cabin.chimneyTop.clone(), phase: i / 5, rise: 3.4,
+        driftX: 1.15, driftZ: 0.55, startScale: 0.6, grow: 2.7, maxOp: 0.25
+      })
+    }
+
+    const domeGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x9ad4ff, transparent: true, opacity: 0.22, roughness: 0.08, metalness: 0.15,
+      clearcoat: 1, clearcoatRoughness: 0.12, emissive: 0x123a4c, emissiveIntensity: 0.55,
+      side: THREE.DoubleSide, depthWrite: false
+    })
+    dome = buildDome({
+      panel: new THREE.MeshStandardMaterial({ color: 0x52616d, roughness: 0.5, metalness: 0.42 }),
+      metal: metalMat, glass: domeGlassMat, window: windowMat, door: cabinDoorMat
+    })
+    dome.group.position.set(domePad.x, domePad.h - 0.12, domePad.z)
+    dome.group.rotation.y = -1.75
+    scene.add(dome.group)
+
+    const iglooGroup = buildIgloo(new THREE.MeshStandardMaterial({ map: iglooTex, roughness: 0.6 }), darkMat)
+    iglooGroup.position.set(iglooPad.x, iglooPad.h - 0.1, iglooPad.z)
+    iglooGroup.rotation.y = -Math.PI / 2 + 0.2
+    iglooGroup.scale.setScalar(1.18)
+    const iglooDoorGlow = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.34, 0.1), lanternMat)
+    iglooDoorGlow.position.set(0, 0.4, 2.4)
+    iglooGroup.add(iglooDoorGlow)
+    const iglooHalo = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTex, color: new THREE.Color().setRGB(1.3, 0.75, 0.35), transparent: true, opacity: 0.42,
+
+      blending: THREE.AdditiveBlending, depthWrite: false
+    }))
+    iglooHalo.position.set(0, 0.46, 2.7)
+    iglooHalo.scale.setScalar(1.7)
+    iglooGroup.add(iglooHalo)
+    lanternHalos.push({ mat: iglooHalo.material, phase: 1.4, base: 0.42, speed: 3.2 })
+    scene.add(iglooGroup)
+
+    const tent = buildTent(new THREE.MeshStandardMaterial({ map: tentTex, color: 0xd97a3d, roughness: 0.85 }), darkMat)
+    tent.position.set(tentPad.x, tentPad.h - 0.06, tentPad.z)
+    tent.rotation.y = -1.45
+    scene.add(tent)
+
+    const snowmobile = buildSnowmobile({
+      paint: paintMat, dark: darkMat, metal: metalMat, glass: domeGlassMat, headlight: headlightMat
+    })
+    snowmobile.position.set(snowPad.x, snowPad.h - 0.05, snowPad.z)
+    snowmobile.rotation.y = 0.65
+    scene.add(snowmobile)
+
+    // sled with cargo
     {
-      const woodMat = new THREE.MeshStandardMaterial({ color: 0x332a22, roughness: 0.95 })
-      const needleMat = new THREE.MeshStandardMaterial({ color: 0x1c3a2e, roughness: 0.85, flatShading: true })
-      const snowMat = new THREE.MeshStandardMaterial({ color: 0xf0f6fc, roughness: 0.9, flatShading: true })
-      const total = 248
+      const sled = buildSled(roofMat)
+      sled.position.set(23.2, getGround(23.2, 23.5), 23.5)
+      sled.rotation.y = -0.55
+      const crateA = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.46, 0.55), woodMat)
+      crateA.position.set(-0.35, 0.48, 0)
+      crateA.rotation.y = 0.2
+      crateA.castShadow = true
+      sled.add(crateA)
+      const crateB = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.36, 0.46), paintMat)
+      crateB.position.set(0.35, 0.45, 0.05)
+      crateB.rotation.y = -0.15
+      crateB.castShadow = true
+      sled.add(crateB)
+      scene.add(sled)
+    }
+
+    // campfire with log seats and a cooking tripod
+    {
+      const fx = firePad.x, fy = firePad.h, fz = firePad.z
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 7) * Math.PI * 2 + 0.2
+        const st = new THREE.Mesh(new THREE.DodecahedronGeometry(0.14 + (i % 3) * 0.03, 0), stoneMat)
+        st.position.set(fx + Math.cos(a) * 0.46, fy + 0.08, fz + Math.sin(a) * 0.46)
+        st.castShadow = true
+        scene.add(st)
+      }
+      for (let i = 0; i < 4; i++) {
+        const log = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.06, 0.78, 6), woodMat)
+        log.rotation.z = Math.PI / 2
+        log.rotation.y = (i / 4) * Math.PI + 0.3
+        log.position.set(fx, fy + 0.11, fz)
+        scene.add(log)
+      }
+      for (const a of [0.6, 2.45, 4.25]) {
+        const bench = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.3, 0.44), woodMat)
+        bench.position.set(fx + Math.cos(a) * 2.15, fy + 0.2, fz + Math.sin(a) * 2.15)
+        bench.rotation.y = -(a + Math.PI / 2)
+        bench.castShadow = true
+        bench.receiveShadow = true
+        scene.add(bench)
+      }
+      // cooking tripod + pot
+      const UP = new THREE.Vector3(0, 1, 0)
+      for (let k = 0; k < 3; k++) {
+        const a = k * (Math.PI * 2 / 3) + 0.3
+        const foot = new THREE.Vector3(fx + Math.cos(a) * 0.82, fy, fz + Math.sin(a) * 0.82)
+        const apex = new THREE.Vector3(fx, fy + 1.35, fz)
+        const dir = apex.clone().sub(foot)
+        const len = dir.length()
+        const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.03, len, 6), metalMat)
+        rod.position.copy(foot).add(apex).multiplyScalar(0.5)
+        rod.quaternion.setFromUnitVectors(UP, dir.normalize())
+        scene.add(rod)
+      }
+      const pot = new THREE.Mesh(new THREE.SphereGeometry(0.22, 14, 10), darkMat)
+      pot.scale.set(1, 0.78, 1)
+      pot.position.set(fx, fy + 0.98, fz)
+      scene.add(pot)
+      const potHandle = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.02, 6, 14, Math.PI), metalMat)
+      potHandle.position.set(fx, fy + 1.16, fz)
+      scene.add(potHandle)
+
+      const flameGeo = new THREE.ConeGeometry(0.11, 0.42, 6)
+      flameGeo.translate(0, 0.21, 0)
+      const flameCols = [
+        new THREE.Color().setRGB(2.4, 1.12, 0.24),
+        new THREE.Color().setRGB(1.95, 0.52, 0.12),
+        new THREE.Color().setRGB(1.5, 0.78, 0.32),
+        new THREE.Color().setRGB(2.1, 0.85, 0.2)
+      ]
+      for (let i = 0; i < 4; i++) {
+        const fmat = new THREE.MeshBasicMaterial({
+          color: flameCols[i], transparent: true, opacity: 0.86,
+          blending: THREE.AdditiveBlending, depthWrite: false
+        })
+        const f = new THREE.Mesh(flameGeo, fmat)
+        f.position.set(fx + (Math.random() - 0.5) * 0.18, fy + 0.12, fz + (Math.random() - 0.5) * 0.18)
+        scene.add(f)
+        flames.push(f)
+      }
+      fireLight = new THREE.PointLight(0xff7a33, 14, 28, 2)
+      fireLight.position.set(fx, fy + 0.95, fz)
+      scene.add(fireLight)
+      for (let i = 0; i < 4; i++) {
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: smokeTex, transparent: true, opacity: 0.25, depthWrite: false }))
+        sp.position.set(fx, fy + 1.25, fz)
+        scene.add(sp)
+        smokes.push({
+          sprite: sp, base: new THREE.Vector3(fx, fy + 1.25, fz), phase: i / 4, rise: 4.4,
+          driftX: 1.0, driftZ: 0.35, startScale: 0.5, grow: 2.5, maxOp: 0.26
+        })
+      }
+    }
+
+    // lantern posts along the shore path
+    LANTERN_POSTS.forEach((p, i) => {
+      const post = makeLanternPost(woodMat, metalMat, lanternMat, glowTex, 2.7 + (i % 2) * 0.25)
+      post.group.position.set(p.x, getGround(p.x, p.z) - 0.02, p.z)
+      post.group.rotation.y = -0.85 + i * 0.55
+      scene.add(post.group)
+      lanternHalos.push({ mat: post.halo.material, phase: i * 1.9, base: 0.55, speed: 4.6 })
+    })
+
+    // radio mast with dishes + rotating anemometer
+    radar = buildRadioMast(metalMat, darkMat, new THREE.MeshStandardMaterial({
+      color: 0x3a0d0b, emissive: 0xff3322, emissiveIntensity: 2.4
+    }))
+    radar.group.position.set(mastPad.x, mastPad.h - 0.04, mastPad.z)
+    radar.group.rotation.y = 0.5
+    scene.add(radar.group)
+    radarBeaconMat = radar.beacon.material
+
+    // ---- camp props: crates, barrels, firewood ----
+    {
+      const crateGeo = new THREE.BoxGeometry(0.78, 0.72, 0.78)
+      const crateMat = new THREE.MeshStandardMaterial({ map: woodTex, color: 0xb08a5e, roughness: 0.85 })
+      const cratePos = [
+        [cabinPad.x + 2.5, cabinPad.z + 3.7, 0.9, 0.2], [cabinPad.x + 3.0, cabinPad.z + 2.9, 0.7, 0.6],
+        [domePad.x - 4.5, domePad.z + 2.5, 0.8, 0.1], [domePad.x - 4.2, domePad.z + 3.3, 0.55, 0.5],
+        [tentPad.x + 2.1, tentPad.z + 0.6, 0.75, 0.3], [tentPad.x - 1.9, tentPad.z + 1.3, 0.65, 0.8],
+        [snowPad.x + 2.1, snowPad.z - 0.4, 0.7, 0.4], [iglooPad.x + 3.2, iglooPad.z - 1.3, 0.85, 0.2],
+        [snowPad.x + 2.3, snowPad.z + 1.4, 0.65, 1.0], [cabinPad.x - 3.9, cabinPad.z - 2.7, 0.8, 0.5],
+        [domePad.x + 3.7, domePad.z - 2.2, 0.75, 0.9], [iglooPad.x - 3.2, iglooPad.z + 2.2, 0.7, 0.3]
+      ]
+      const crates = new THREE.InstancedMesh(crateGeo, crateMat, cratePos.length)
+      const dum = new THREE.Object3D()
+      cratePos.forEach(([x, z, sc, ry], i) => {
+        dum.position.set(x, getGround(x, z) + 0.36 * sc, z)
+        dum.rotation.set(0, ry, 0)
+        dum.scale.setScalar(sc)
+        dum.updateMatrix()
+        crates.setMatrixAt(i, dum.matrix)
+      })
+      crates.instanceMatrix.needsUpdate = true
+      crates.castShadow = true
+      crates.receiveShadow = true
+      scene.add(crates)
+
+      const barrelMat = new THREE.MeshStandardMaterial({ color: 0x8a3c2e, roughness: 0.45, metalness: 0.45 })
+      const barrelPos = [
+        [cabinPad.x + 4.4, cabinPad.z - 0.2], [cabinPad.x + 4.7, cabinPad.z + 0.7],
+        [domePad.x - 5.0, domePad.z - 0.4], [domePad.x - 5.2, domePad.z - 1.2],
+        [snowPad.x + 1.2, snowPad.z + 1.9], [tentPad.x + 2.4, tentPad.z - 1.0]
+      ]
+      const barrels = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.3, 0.32, 0.86, 12), barrelMat, barrelPos.length)
+      barrelPos.forEach(([x, z], i) => {
+        dum.position.set(x, getGround(x, z) + 0.43, z)
+        dum.rotation.set(0, i * 1.1, 0)
+        dum.scale.set(1, 1, 1)
+        dum.updateMatrix()
+        barrels.setMatrixAt(i, dum.matrix)
+      })
+      barrels.instanceMatrix.needsUpdate = true
+      barrels.castShadow = true
+      scene.add(barrels)
+
+      // firewood stacked against the cabin side wall (cabin local space)
+      const logGeo = new THREE.CylinderGeometry(0.1, 0.11, 0.9, 7)
+      logGeo.rotateZ(Math.PI / 2)
+      const pile = new THREE.InstancedMesh(logGeo, logEndMat, 20)
+      let pi = 0
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 5; col++) {
+          dum.position.set(4.0 + (row % 2) * 0.1, 0.17 + row * 0.19, -2.15 + col * 0.23)
+          dum.rotation.set(0, 0.04 * (col - 2), 0)
+          dum.scale.set(1, 1, 1)
+          dum.updateMatrix()
+          pile.setMatrixAt(pi++, dum.matrix)
+        }
+      }
+      pile.instanceMatrix.needsUpdate = true
+      pile.castShadow = true
+      cabin.group.add(pile)
+    }
+
+    // ---- terrain sampling helpers used by wandering animals ----
+    function findLandSpot(placed, minDist, xMin = -82, xMax = 92, zMin = -36, zMax = 84) {
+      for (let attempt = 0; attempt < 420; attempt++) {
+        const z = zMin + Math.random() * (zMax - zMin)
+        const side = Math.random() < 0.5 ? -1 : 1
+        const x = fjordCenterX(z) + side * (fjordHalfWidth(z) + 4 + Math.random() * 22)
+        if (x < xMin || x > xMax) continue
+        const h = getGround(x, z)
+        if (h < SAFE_H + 0.6 || h > 11) continue
+        if (inFjord(x, z, 4) || inBuildingPad(x, z, 2.4)) continue
+        if (occupiedSpots.some((q) => Math.hypot(q.x - x, q.z - z) < 7)) continue
+        if (placed.some((q) => Math.hypot(q.x - x, q.z - z) < minDist)) continue
+        return { x, z, h }
+      }
+      const z = 44
+      const x = fjordCenterX(z) + fjordHalfWidth(z) + 12
+      return { x, z, h: getGround(x, z) }
+    }
+
+    function findNearLand(bx, bz, dMin, dMax) {
+      for (let attempt = 0; attempt < 120; attempt++) {
+        const a = Math.random() * Math.PI * 2
+        const d = dMin + Math.random() * (dMax - dMin)
+        const x = bx + Math.cos(a) * d
+        const z = bz + Math.sin(a) * d
+        const h = getGround(x, z)
+        if (h < SAFE_H + 0.5 || h > 10 || inFjord(x, z, 4) || inBuildingPad(x, z, 2)) continue
+        return { x, z, h }
+      }
+      return null
+    }
+
+    function pickDryTarget(a, spread = 44) {
+      const side = Math.sign(a.pos.x - fjordCenterX(a.pos.z)) || 1
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const z = THREE.MathUtils.clamp(a.pos.z + (Math.random() - 0.5) * spread, -36, 86)
+        const x = fjordCenterX(z) + side * (fjordHalfWidth(z) + 4.5 + Math.random() * 26)
+        const h = getGround(x, z)
+        if (h < SAFE_H + 0.5 || h > 12) continue
+        if (inBuildingPad(x, z, 1.5) || inFjord(x, z, 3.5)) continue
+        a.target.set(x, h, z)
+        return
+      }
+      a.target.copy(a.pos)
+    }
+
+    function stepToward(a, delta, speed, minH) {
+      const dx = a.target.x - a.pos.x
+      const dz = a.target.z - a.pos.z
+      const dist = Math.hypot(dx, dz)
+      if (dist < 1.4) return false
+      let dirX = dx / dist
+      let dirZ = dz / dist
+      for (const p of buildingPads) {
+        const avoid = p.inner + 1.8
+        const ex = a.pos.x - p.x
+        const ez = a.pos.z - p.z
+        const ed = Math.hypot(ex, ez)
+        if (ed < avoid) {
+          const ux = ed > 0.0001 ? ex / ed : 1
+          const uz = ed > 0.0001 ? ez / ed : 0
+          let tx = -uz
+          let tz = ux
+          if (tx * dx + tz * dz < 0) { tx = -tx; tz = -tz }
+          const closeness = (1 - Math.min(1, ed / avoid)) * 2.3
+          dirX += (tx * 0.85 + ux * 0.55) * closeness
+          dirZ += (tz * 0.85 + uz * 0.55) * closeness
+        }
+      }
+      const dl = Math.hypot(dirX, dirZ) || 1
+      dirX /= dl
+      dirZ /= dl
+      let nx = a.pos.x + dirX * speed * delta
+      let nz = a.pos.z + dirZ * speed * delta
+      for (const p of buildingPads) {
+        const ex = nx - p.x
+        const ez = nz - p.z
+        const ed = Math.hypot(ex, ez)
+        if (ed < p.inner) {
+          const ux = ed > 0.0001 ? ex / ed : 1
+          const uz = ed > 0.0001 ? ez / ed : 0
+          nx = p.x + ux * p.inner
+          nz = p.z + uz * p.inner
+        }
+      }
+      const nh = getGround(nx, nz)
+      if (a.pos.y >= minH && (nh < minH || inFjord(nx, nz, 1.2))) return false
+      a.pos.set(nx, nh, nz)
+      return true
+    }
+
+    // ---- snowy pines (branchy merged geometry, instanced) ----
+    {
+      const wood = new THREE.MeshStandardMaterial({ color: 0x342b23, roughness: 0.95 })
+      const needles = new THREE.MeshStandardMaterial({ color: 0x193c30, roughness: 0.85, flatShading: true })
+      const snow = new THREE.MeshStandardMaterial({ color: 0xf0f6fc, roughness: 0.9, flatShading: true })
+      const total = 324
       const perVariant = Math.ceil(total / 3)
-      const meshes = [0, 1, 2].map((v) => {
-        const vg = buildPineGeos(makeSeededRand(9000 + v * 777))
+      const variants = [0, 1, 2].map((v) => {
+        const vg = buildPineGeos(makeSeededRand(9100 + v * 911))
         return {
           vUsed: 0,
-          wood: new THREE.InstancedMesh(vg.wood, woodMat, perVariant),
-          needles: new THREE.InstancedMesh(vg.needles, needleMat, perVariant),
-          snow: new THREE.InstancedMesh(vg.snow, snowMat, perVariant)
+          wood: new THREE.InstancedMesh(vg.wood, wood, perVariant),
+          needles: new THREE.InstancedMesh(vg.needles, needles, perVariant),
+          snow: new THREE.InstancedMesh(vg.snow, snow, perVariant)
         }
       })
-      const dummy = new THREE.Object3D()
+      const dum = new THREE.Object3D()
       let placed = 0
       const placeTree = (x, z, h, s) => {
-        const m = meshes[placed % 3]
-        const k = m.vUsed++
-        dummy.position.set(x, h + 0.02, z)
-        dummy.rotation.set(0, Math.random() * Math.PI * 2, 0)
-        dummy.scale.setScalar(s)
-        dummy.updateMatrix()
-        for (const im of [m.wood, m.needles, m.snow]) im.setMatrixAt(k, dummy.matrix)
+        const m = variants[placed % 3]
+        const k = m.vUsed
+        if (k >= perVariant) return
+        m.vUsed++
+        dum.position.set(x, h + 0.02, z)
+        dum.rotation.set(0, Math.random() * Math.PI * 2, 0)
+        dum.scale.setScalar(s)
+        dum.updateMatrix()
+        for (const im of [m.wood, m.needles, m.snow]) im.setMatrixAt(k, dum.matrix)
+        placed++
       }
       let attempts = 0
-      while (placed < 240 && attempts < 2400) {
+      while (placed < 296 && attempts < 4600) {
         attempts++
-        const x = (Math.random() - 0.5) * 170
-        const z = (Math.random() - 0.5) * 170
+        const x = (Math.random() - 0.5) * 200
+        const z = -86 + Math.random() * 192
         const h = getHeight(x, z)
-        if (inLagoon(x, z, 4) || h < 1.0 || h > 10) continue
-        placeTree(x, z, h, 0.5 + Math.random() * 0.8)
-        placed++
+        if (inFjord(x, z, 4) || h < 1.1 || h > 13.5) continue
+        if (inBuildingPad(x, z, 2.6)) continue
+        if (x > 16 && x < 47 && z > -5 && z < 38) continue
+        if (Math.abs(x - fjordCenterX(GLACIER_Z)) < 22 && z < -32) continue
+        placeTree(x, z, h, 0.52 + Math.random() * 0.85)
       }
-      // hero pines: larger, on good dry spots
-      const placedHero = []
-      while (placed < total) {
-        const p = findDrySpot(placedHero, 85, 12)
-        placedHero.push(p)
-        occupiedSpots.push(p)
-        placeTree(p.x, p.z, p.h, 1.7 + Math.random() * 0.9)
-        placed++
+      const heroSpots = []
+      attempts = 0
+      while (placed < total && attempts < 1200) {
+        attempts++
+        const side = Math.random() < 0.5 ? -1 : 1
+        const z = -34 + Math.random() * 112
+        const x = fjordCenterX(z) + side * (fjordHalfWidth(z) + 5 + Math.random() * 24)
+        const h = getHeight(x, z)
+        if (h < 1.3 || h > 11.5 || inFjord(x, z, 4) || inBuildingPad(x, z, 3.2)) continue
+        if (x > 14 && x < 48 && z > -8 && z < 40) continue
+        if (heroSpots.some((p) => Math.hypot(p.x - x, p.z - z) < 12)) continue
+        heroSpots.push({ x, z })
+        placeTree(x, z, h, 1.55 + Math.random() * 0.95)
       }
-      for (const m of meshes) {
+      for (const m of variants) {
         for (const im of [m.wood, m.needles, m.snow]) {
           im.count = m.vUsed
           im.instanceMatrix.needsUpdate = true
@@ -1770,34 +3231,35 @@ export function useArcticScene(containerRef) {
       }
     }
 
-    // ---- rocks (with snow caps) ----
+    // ---- rocks (with snow caps) + snow drifts ----
     {
-      const dummy = new THREE.Object3D()
+      const dum = new THREE.Object3D()
       const rockGeo = new THREE.DodecahedronGeometry(1, 0)
-      const rockMat = new THREE.MeshStandardMaterial({ color: 0x55606c, roughness: 0.95, flatShading: true })
+      const rockMat = new THREE.MeshStandardMaterial({ color: 0x48535f, roughness: 0.95, flatShading: true })
       const capMat = new THREE.MeshStandardMaterial({ color: 0xeef4fa, roughness: 0.9, flatShading: true })
-      const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 45)
-      const caps = new THREE.InstancedMesh(rockGeo, capMat, 45)
+      const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 56)
+      const caps = new THREE.InstancedMesh(rockGeo, capMat, 56)
       let placed = 0
       let attempts = 0
-      while (placed < 45 && attempts < 400) {
+      while (placed < 56 && attempts < 700) {
         attempts++
-        const x = (Math.random() - 0.5) * 140
-        const z = (Math.random() - 0.5) * 140
-        const h = getHeight(x, z)
-        if (inLagoon(x, z, 3) || h < 0.4) continue
-        const sx = 0.5 + Math.random() * 1.3
+        const z = -40 + Math.random() * 132
+        const side = Math.random() < 0.5 ? -1 : 1
+        const x = fjordCenterX(z) + side * (fjordHalfWidth(z) + 1.5 + Math.random() * 35)
+        const h = getGround(x, z)
+        if (h < 0.4 || inBuildingPad(x, z, 1.5) || (x > 15 && x < 46 && z > -5 && z < 38)) continue
+        const sx = 0.5 + Math.random() * 1.4
         const sy = 0.4 + Math.random() * 0.9
-        const sz = 0.5 + Math.random() * 1.3
-        dummy.position.set(x, h + sy * 0.35, z)
-        dummy.rotation.set(Math.random(), Math.random() * Math.PI, Math.random())
-        dummy.scale.set(sx, sy, sz)
-        dummy.updateMatrix()
-        rocks.setMatrixAt(placed, dummy.matrix)
-        dummy.position.set(x, h + sy * 0.72, z)
-        dummy.scale.set(sx * 0.7, sy * 0.4, sz * 0.7)
-        dummy.updateMatrix()
-        caps.setMatrixAt(placed, dummy.matrix)
+        const sz = 0.5 + Math.random() * 1.4
+        dum.position.set(x, h + sy * 0.32, z)
+        dum.rotation.set(Math.random(), Math.random() * Math.PI, Math.random())
+        dum.scale.set(sx, sy, sz)
+        dum.updateMatrix()
+        rocks.setMatrixAt(placed, dum.matrix)
+        dum.position.set(x, h + sy * 0.68, z)
+        dum.scale.set(sx * 0.72, sy * 0.4, sz * 0.72)
+        dum.updateMatrix()
+        caps.setMatrixAt(placed, dum.matrix)
         placed++
       }
       rocks.count = placed
@@ -1806,201 +3268,566 @@ export function useArcticScene(containerRef) {
       caps.instanceMatrix.needsUpdate = true
       rocks.castShadow = true
       scene.add(rocks, caps)
-    }
 
-    // ---- snow drifts ----
-    {
-      const N = 26
+      const N = 32
       const dGeo = new THREE.SphereGeometry(1, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2)
-      const dMat = new THREE.MeshStandardMaterial({ color: 0xf2f8fd, roughness: 0.95 })
-      const im = new THREE.InstancedMesh(dGeo, dMat, N)
-      const dummy = new THREE.Object3D()
-      let placed = 0
-      for (let attempts = 0; placed < N && attempts < N * 12; attempts++) {
-        const x = (Math.random() - 0.5) * 150
-        const z = (Math.random() - 0.5) * 150
-        const h = getHeight(x, z)
-        if (inLagoon(x, z, 3) || h < 0.3 || h > 9) continue
-        dummy.position.set(x, h - 0.05, z)
-        dummy.rotation.set(0, 0.6 + (Math.random() - 0.5) * 0.6, 0)
-        dummy.scale.set(2 + Math.random() * 3, 0.3 + Math.random() * 0.45, 0.9 + Math.random() * 1.4)
-        dummy.updateMatrix()
-        im.setMatrixAt(placed++, dummy.matrix)
+      const drifts = new THREE.InstancedMesh(dGeo, snowMat, N)
+      let dPlaced = 0
+      for (let a = 0; dPlaced < N && a < N * 16; a++) {
+        const z = -34 + Math.random() * 118
+        const side = Math.random() < 0.5 ? -1 : 1
+        const x = fjordCenterX(z) + side * (fjordHalfWidth(z) + 2.5 + Math.random() * 26)
+        const h = getGround(x, z)
+        if (h < 0.3 || h > 10 || inBuildingPad(x, z, 1.0)) continue
+        dum.position.set(x, h - 0.06, z)
+        dum.rotation.set(0, 0.7 + (Math.random() - 0.5) * 0.8, 0)
+        dum.scale.set(2.2 + Math.random() * 3.2, 0.3 + Math.random() * 0.45, 1.0 + Math.random() * 1.6)
+        dum.updateMatrix()
+        drifts.setMatrixAt(dPlaced++, dum.matrix)
       }
-      im.count = placed
-      im.instanceMatrix.needsUpdate = true
-      im.receiveShadow = true
-      scene.add(im)
+      drifts.count = dPlaced
+      drifts.instanceMatrix.needsUpdate = true
+      drifts.receiveShadow = true
+      scene.add(drifts)
     }
 
-    // ---- snow ----
-    {
-      const count = 2600
-      const pos = new Float32Array(count * 3)
-      for (let i = 0; i < count; i++) {
-        pos[i * 3] = (Math.random() - 0.5) * 160
-        pos[i * 3 + 1] = Math.random() * 38
-        pos[i * 3 + 2] = (Math.random() - 0.5) * 160
-      }
-      const geo = new THREE.BufferGeometry()
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-      const mat = new THREE.PointsMaterial({
-        color: 0xffffff, size: 0.14, transparent: true, opacity: 0.7,
-        depthWrite: false, sizeAttenuation: true
-      })
-      snowPts = new THREE.Points(geo, mat)
-      scene.add(snowPts)
-    }
-
-    // ---- animals ----
+    // ---- wildlife ----
     {
       const bearFurTex = makeBearFurTexture()
       const foxFurTex = makeFurTexture('#e9e4d8', 'rgba(150,140,125,0.32)', 'rgba(255,255,255,0.4)')
       const reinFurTex = makeReindeerCoatTexture()
-      texAssets.push(bearFurTex, foxFurTex, reinFurTex)
-      const darkMat = new THREE.MeshStandardMaterial({ color: 0x2a2622, roughness: 0.7 })
+      const owlFurTex = makeFurTexture('#e8e3d8', 'rgba(86,76,66,0.48)', 'rgba(255,255,255,0.45)')
+      const sealFurTex = makeFurTexture('#aebbc6', 'rgba(58,72,86,0.38)', 'rgba(232,242,248,0.36)')
+      texAssets.push(bearFurTex, foxFurTex, reinFurTex, owlFurTex, sealFurTex)
+
+      const darkMatA = new THREE.MeshStandardMaterial({ color: 0x1d1b19, roughness: 0.6 })
       const antlerMat = new THREE.MeshStandardMaterial({ color: 0x4a3a28, roughness: 0.8 })
       const creamMat = new THREE.MeshStandardMaterial({ color: 0xe8ddc8, roughness: 0.85 })
       const shineMat = new THREE.MeshBasicMaterial({ color: 0xfff6e0 })
-      const bearKit = { fur: new THREE.MeshStandardMaterial({ map: bearFurTex, roughness: 0.9 }), dark: darkMat, cream: creamMat, shine: shineMat }
-      const foxKit = { fur: new THREE.MeshStandardMaterial({ map: foxFurTex, roughness: 0.85 }), dark: darkMat }
-      const reinKit = { fur: new THREE.MeshStandardMaterial({ map: reinFurTex, roughness: 0.9 }), dark: darkMat, antler: antlerMat, cream: creamMat, shine: shineMat }
+      const whiskerMat = new THREE.MeshBasicMaterial({ color: 0xd8e2ea })
+      const owlEyeMat = new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(1.8, 1.25, 0.2) })
+      const owlBeakMat = new THREE.MeshStandardMaterial({ color: 0x3a342c, roughness: 0.6 })
+
+      const bearKit = {
+        fur: new THREE.MeshStandardMaterial({ map: bearFurTex, roughness: 0.88 }),
+        dark: darkMatA, cream: creamMat, shine: shineMat
+      }
+      const foxKit = {
+        fur: new THREE.MeshStandardMaterial({ map: foxFurTex, roughness: 0.85 }),
+        dark: darkMatA
+      }
+      const reinKit = {
+        fur: new THREE.MeshStandardMaterial({ map: reinFurTex, roughness: 0.9 }),
+        dark: darkMatA, antler: antlerMat, cream: creamMat, shine: shineMat
+      }
+      const owlKit = {
+        feather: new THREE.MeshStandardMaterial({
+          map: owlFurTex, roughness: 0.85, side: THREE.DoubleSide,
+          emissive: 0x4a5666, emissiveIntensity: 0.55
+        }),
+        dark: darkMatA, eye: owlEyeMat, beak: owlBeakMat
+      }
+      const sealKit = {
+        fur: new THREE.MeshStandardMaterial({
+          map: sealFurTex, roughness: 0.55, metalness: 0.04,
+          emissive: 0x2a3644, emissiveIntensity: 0.4
+        }),
+        dark: darkMatA, shine: shineMat, whisker: whiskerMat
+      }
 
       const placed = []
-      const spawn = (xMax, minDist) => {
-        const p = findDrySpot(placed, xMax, minDist)
+      const spawn = (minDist) => {
+        const p = findLandSpot(placed, minDist)
         placed.push(p)
         return p
       }
 
-      // polar bears (2)
+      // polar bears
       for (let i = 0; i < 2; i++) {
-        const p = spawn(60, 14)
+        const p = spawn(15)
         const b = makeBear(bearKit)
-        b.group.scale.setScalar(1.4 + Math.random() * 0.25)
+        b.group.scale.setScalar(1.35 + Math.random() * 0.25)
         b.group.position.set(p.x, p.h, p.z)
         scene.add(b.group)
         bears.push({
-          group: b.group, legs: b.legs,
-          body: b.body, head: b.head, earL: b.earL, earR: b.earR, tail: b.tail,
-          pos: new THREE.Vector3(p.x, p.h, p.z),
-          target: new THREE.Vector3(),
+          group: b.group, legs: b.legs, body: b.body, head: b.head,
+          earL: b.earL, earR: b.earR, tail: b.tail,
+          pos: new THREE.Vector3(p.x, p.h, p.z), target: new THREE.Vector3(),
           state: 'idle', idle: 1 + Math.random() * 4, phase: Math.random() * 10,
           seed: Math.random() * Math.PI * 2, earTwitch: 2 + Math.random() * 5, earAmp: 0
         })
       }
 
-      // arctic foxes (6)
+      // arctic foxes
       for (let i = 0; i < 6; i++) {
-        const p = spawn(52 + (i % 3) * 2, 12)
+        const p = spawn(11)
         const f = makeFox(foxKit)
-        f.group.scale.setScalar(0.6 + Math.random() * 0.2)
+        f.group.scale.setScalar(0.62 + Math.random() * 0.2)
         f.group.position.set(p.x, p.h, p.z)
         scene.add(f.group)
         foxes.push({
           group: f.group, legs: f.legs, tail: f.tail,
-          pos: new THREE.Vector3(p.x, p.h, p.z),
-          target: new THREE.Vector3(),
+          pos: new THREE.Vector3(p.x, p.h, p.z), target: new THREE.Vector3(),
           state: 'idle', idle: Math.random() * 3, phase: Math.random() * 10
         })
       }
 
-      // reindeer herds (2 x 4: 2 antlered adults + 2 calves each)
+      // reindeer herds (2 adults + 2 calves each)
       for (let h = 0; h < 2; h++) {
-        const hp = spawn(62, 16)
-        const herdSpots = [hp, findNearDry(hp.x, hp.z, 3, 6), findNearDry(hp.x, hp.z, 4, 7), findNearDry(hp.x, hp.z, 2, 6)].filter(Boolean)
+        const hp = spawn(18)
+        const herdSpots = [hp, findNearLand(hp.x, hp.z, 3, 6), findNearLand(hp.x, hp.z, 4, 7), findNearLand(hp.x, hp.z, 2, 6)].filter(Boolean)
         for (let i = 0; i < herdSpots.length; i++) {
           const p = herdSpots[i]
           const adult = i < 2
           const r = makeReindeer(adult, reinKit)
-          r.group.scale.setScalar(adult ? (i === 0 ? 1.1 : 1.0) : 0.6)
+          r.group.scale.setScalar(adult ? (i === 0 ? 1.12 : 1.0) : 0.58)
           r.group.position.set(p.x, p.h, p.z)
           scene.add(r.group)
           reindeer.push({
-            group: r.group, legs: r.legs,
-            body: r.body, head: r.head, earL: r.earL, earR: r.earR, tail: r.tail,
-            pos: new THREE.Vector3(p.x, p.h, p.z),
-            target: new THREE.Vector3(),
-            state: 'idle', idle: 2 + Math.random() * 5,
-            speed: adult ? 0.9 : 1.1,
+            group: r.group, legs: r.legs, body: r.body, head: r.head,
+            earL: r.earL, earR: r.earR, tail: r.tail,
+            pos: new THREE.Vector3(p.x, p.h, p.z), target: new THREE.Vector3(),
+            state: 'idle', idle: 2 + Math.random() * 5, speed: adult ? 0.9 : 1.1,
             seed: Math.random() * Math.PI * 2, earTwitch: 2 + Math.random() * 5, earAmp: 0
+          })
+        }
+      }
+
+      // perched snowy owls: one on the cabin porch canopy, one on a shore perch
+      {
+        const owl1 = makeOwl(owlKit, false)
+        cabin.group.add(owl1.group)
+        owl1.group.position.set(-1.0, 2.94, 3.05)
+        owl1.group.rotation.y = -Math.PI / 2 + 0.3
+        owl1.group.scale.setScalar(1.25)
+        perchedOwls.push({ group: owl1.group, head: owl1.head, tail: owl1.tail, phase: 0.6 })
+
+        const perchX = 21.8, perchZ = 16.4
+        const perchY = getGround(perchX, perchZ)
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.11, 2.05, 8), roofMat)
+        post.position.set(perchX, perchY + 1.0, perchZ)
+        post.castShadow = true
+        scene.add(post)
+        const cross = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.09, 0.09), roofMat)
+        cross.position.set(perchX, perchY + 1.94, perchZ)
+        cross.rotation.y = 0.6
+        cross.castShadow = true
+        scene.add(cross)
+        const owl2 = makeOwl(owlKit, false)
+        owl2.group.position.set(perchX + 0.18, perchY + 2.01, perchZ - 0.1)
+        owl2.group.rotation.y = -Math.PI / 2 - 0.55
+        owl2.group.scale.setScalar(1.3)
+        scene.add(owl2.group)
+        perchedOwls.push({ group: owl2.group, head: owl2.head, tail: owl2.tail, phase: 2.8 })
+      }
+
+      // flying snowy owls circling over the fjord and camp
+      {
+        const specs = [
+          { cx: 10, cz: 4, rx: 21, rz: 25, y: 20, speed: 0.16, dir: 1, scale: 1.25, phase: 0 },
+          { cx: 6, cz: -4, rx: 26, rz: 30, y: 25, speed: 0.12, dir: -1, scale: 1.35, phase: 2.6 }
+        ]
+        for (const spec of specs) {
+          const owl = makeOwl(owlKit, true)
+          owl.group.rotation.y = -Math.PI / 2
+          const outer = new THREE.Group()
+          outer.add(owl.group)
+          outer.scale.setScalar(spec.scale)
+          scene.add(outer)
+          flyingOwls.push({
+            group: outer, wingL: owl.wingL, wingR: owl.wingR, head: owl.head, tail: owl.tail,
+            cx: spec.cx, cz: spec.cz, rx: spec.rx, rz: spec.rz, y: spec.y,
+            speed: spec.speed, dir: spec.dir, scale: spec.scale, phase: spec.phase
+          })
+        }
+      }
+
+      // seals hauled out on the pan ice near camp
+      {
+        const sealDefs = [
+          { x: 0.3, y: 0.38, z: 0.4, ry: -2.6, s: 1.15, phase: 0.4 },
+          { x: -1.5, y: 0.38, z: -0.5, ry: -0.7, s: 0.95, phase: 2.1 },
+          { x: 1.2, y: 0.38, z: -1.6, ry: -2.9, s: 0.66, phase: 4.0 }
+        ]
+        for (const def of sealDefs) {
+          const s = makeSeal(sealKit)
+          s.group.position.set(def.x, def.y, def.z)
+          s.group.rotation.y = def.ry
+          s.group.scale.setScalar(def.s)
+          sealFloeGroup.add(s.group)
+          seals.push({ group: s.group, head: s.head, tail: s.tail, phase: def.phase })
+        }
+      }
+
+      // orcas cruising the open lead (opaque bodies, water rendered over submerged parts)
+      {
+        const orcaKit = {
+          black: new THREE.MeshStandardMaterial({ color: 0x111923, roughness: 0.3, metalness: 0.14 }),
+          white: new THREE.MeshStandardMaterial({ color: 0xe8eef2, roughness: 0.42 }),
+          grey: new THREE.MeshStandardMaterial({ color: 0x9eadb8, roughness: 0.45 }),
+          eye: new THREE.MeshStandardMaterial({ color: 0x05080c, roughness: 0.3 })
+        }
+        const orcaDefs = [
+          { homeOffset: 44, lane: -0.3, phase: 0, speed: 2.25, scale: 0.92 },
+          { homeOffset: 92, lane: 0.35, phase: 2.4, speed: 2.0, scale: 0.72 }
+        ]
+        for (const def of orcaDefs) {
+          const o = makeOrca(orcaKit)
+          o.group.scale.setScalar(def.scale)
+          o.group.position.set(fjordCenterX(40) + def.lane, WATER_Y - 1, 40)
+          scene.add(o.group)
+          orcas.push({
+            group: o.group, tail: o.tail, lane: def.lane, phase: def.phase,
+            speed: def.speed, homeOffset: def.homeOffset, scale: def.scale
           })
         }
       }
     }
 
-    const onResize = () => {
-      const w = container.clientWidth
-      const h = container.clientHeight
-      camera.aspect = w / h
-      camera.updateProjectionMatrix()
-      renderer.setSize(w, h)
+    // ---- falling snow (clamped point size: no giant near-camera flakes) ----
+    {
+      const count = 2800
+      const pos = new Float32Array(count * 3)
+      const flakeSize = new Float32Array(count)
+      for (let i = 0; i < count; i++) {
+        pos[i * 3] = -75 + Math.random() * 160
+        pos[i * 3 + 1] = -1 + Math.random() * 39
+        pos[i * 3 + 2] = -60 + Math.random() * 160
+        flakeSize[i] = 0.55 + Math.pow(Math.random(), 1.6) * 1.5
+      }
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+      geo.setAttribute('aSize', new THREE.BufferAttribute(flakeSize, 1))
+      snowParticleMat = new THREE.ShaderMaterial({
+        vertexShader: SNOW_VERT,
+        fragmentShader: SNOW_FRAG,
+        uniforms: { uPixelRatio: { value: dpr } },
+        transparent: true,
+        depthWrite: false,
+        fog: false
+      })
+      snowPts = new THREE.Points(geo, snowParticleMat)
+      snowPts.frustumCulled = false
+      scene.add(snowPts)
     }
-    window.addEventListener('resize', onResize)
-    dispose.onCleanup = () => {
-      window.removeEventListener('resize', onResize)
+
+    // ---- ground spindrift + lead mist ----
+    for (let i = 0; i < 8; i++) {
+      const z = -14 + i * 9 + Math.random() * 4
+      const side = i % 2 ? 1 : -1
+      const x = fjordCenterX(z) + side * (fjordHalfWidth(z) + 6 + Math.random() * 10)
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: mistTex, color: 0xcfe4f4, transparent: true, opacity: 0.11, depthWrite: false
+      }))
+      sp.position.set(x, getGround(x, z) + 1.4, z)
+      sp.scale.set(18 + Math.random() * 10, 3.4 + Math.random() * 1.8, 1)
+      scene.add(sp)
+      wisps.push({
+        sprite: sp, lead: false, baseX: x, baseZ: z, baseY: sp.position.y,
+        phase: Math.random() * 8, speed: 0.16 + Math.random() * 0.12,
+        amp: 6 + Math.random() * 8, baseOp: 0.08 + Math.random() * 0.05
+      })
     }
+    for (let i = 0; i < 6; i++) {
+      const z = -28 + i * 15 + Math.random() * 4
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: mistTex, color: 0xbfe2ec, transparent: true, opacity: 0.12, depthWrite: false
+      }))
+      sp.position.set(fjordCenterX(z), WATER_Y + 1.0, z)
+      sp.scale.set(10 + Math.random() * 5, 2.8 + Math.random() * 1.4, 1)
+      scene.add(sp)
+      wisps.push({
+        sprite: sp, lead: true, baseX: 0, baseZ: z, baseY: WATER_Y + 1.0,
+        phase: Math.random() * 8, speed: 0.15 + Math.random() * 0.08,
+        amp: 1.4 + Math.random() * 1.2, baseOp: 0.1 + Math.random() * 0.04
+      })
+    }
+
+    // ---- camp focus pose ----
+    campPose = {
+      target: new THREE.Vector3(29.2, cabinPad.h + 1.4, 15.6),
+      offset: new THREE.Vector3(-13.0, 5.2, 14.6)
+    }
+
+
+    // ---- camera focus presets ----
+    const VIEW_DEFS = {
+      overview: {},
+      aurora: {},
+      camp: {},
+      glacier: {},
+      seals: { following: true },
+      orca: { following: true }
+    }
+    const camAnim = { tween: null, followKey: null, prevAnchor: new THREE.Vector3(), focusOrca: 0 }
+    const _viewPos = new THREE.Vector3()
+    const _viewTgt = new THREE.Vector3()
+    const _viewAnchor = new THREE.Vector3()
+    const _viewDelta = new THREE.Vector3()
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+
+    function getViewPose(key, outPos, outTarget) {
+      const aspect = camera.aspect
+      if (key === 'overview') {
+        outTarget.fromArray(OVERVIEW_TARGET)
+        outPos.fromArray(OVERVIEW_CAM)
+        if (aspect < 1) {
+          const pull = Math.min(1.6, 1 / Math.max(0.62, Math.sqrt(aspect)))
+          outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
+        }
+      } else if (key === 'aurora') {
+        outPos.set(4, 3.2, 38)
+        outTarget.set(2, 16, -30)
+        if (aspect < 1) {
+          const pull = Math.min(1.16, 1 / Math.max(0.84, Math.sqrt(aspect)))
+          outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
+        }
+      } else if (key === 'camp') {
+        outTarget.copy(campPose.target)
+        outPos.copy(campPose.target).add(campPose.offset)
+      } else if (key === 'glacier') {
+        outTarget.copy(glacierPose.target)
+        outPos.copy(glacierPose.target).add(glacierPose.offset)
+      } else if (key === 'seals') {
+        const p = sealFloeGroup.position
+        outTarget.set(p.x, p.y + 1.15, p.z)
+        outPos.set(p.x + 4.8, p.y + 3.1, p.z + 6.6)
+      } else if (key === 'orca') {
+        const o = (orcas[camAnim.focusOrca] || orcas[0]).group.position
+        outTarget.set(o.x, WATER_Y + 0.35, o.z)
+        outPos.set(o.x + 4.8, WATER_Y + 4.1, o.z + 6.4)
+      }
+    }
+
+    function getFollowAnchor(key, out) {
+      if (key === 'seals') return out.copy(sealFloeGroup.position)
+      if (key === 'orca') {
+        const o = (orcas[camAnim.focusOrca] || orcas[0]).group.position
+        return out.set(o.x, WATER_Y + 0.35, o.z)
+      }
+      getViewPose(key, _viewPos, out)
+      return out
+    }
+
+    function updateCameraFocus(delta) {
+      if (camAnim.tween) {
+        const tw = camAnim.tween
+        tw.t = Math.min(1, tw.t + delta / tw.dur)
+        getViewPose(tw.key, _viewPos, _viewTgt)
+        const k = easeInOutCubic(tw.t)
+        camera.position.lerpVectors(tw.fromPos, _viewPos, k)
+        orbit.target.lerpVectors(tw.fromTgt, _viewTgt, k)
+        if (tw.t >= 1) {
+          camAnim.tween = null
+          if (VIEW_DEFS[tw.key].following) {
+            camAnim.followKey = tw.key
+            getFollowAnchor(tw.key, camAnim.prevAnchor)
+          }
+        }
+        return
+      }
+      if (camAnim.followKey) {
+        getFollowAnchor(camAnim.followKey, _viewAnchor)
+        _viewDelta.subVectors(_viewAnchor, camAnim.prevAnchor)
+        camera.position.add(_viewDelta)
+        orbit.target.add(_viewDelta)
+        camAnim.prevAnchor.copy(_viewAnchor)
+      }
+    }
+
+    focusController = (key) => {
+      const def = VIEW_DEFS[key]
+      if (!def || !camera || !orbit) return
+      focusKey.value = key
+      autoRotate.value = key === 'overview'
+      if (key === 'orca' && orcas.length > 1) {
+        camAnim.focusOrca = orcas[1].group.position.y > orcas[0].group.position.y ? 1 : 0
+      }
+      camAnim.tween = {
+        key, t: 0, dur: 1.6,
+        fromPos: camera.position.clone(),
+        fromTgt: orbit.target.clone()
+      }
+      camAnim.followKey = null
+    }
+    const cancelFocusTween = () => {
+      if (!camAnim.tween) return
+      const key = camAnim.tween.key
+      camAnim.tween = null
+      if (VIEW_DEFS[key]?.following) {
+        camAnim.followKey = key
+        getFollowAnchor(key, camAnim.prevAnchor)
+      }
+    }
+    const onFocusPointer = () => cancelFocusTween()
+    const onFocusWheel = () => cancelFocusTween()
+    const onFocusKeyDown = (e) => {
+      if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) return
+      if (camAnim.tween || camAnim.followKey) {
+        camAnim.tween = null
+        camAnim.followKey = null
+        if (focusKey.value !== 'overview' && focusKey.value !== 'free') focusKey.value = 'free'
+      }
+    }
+    renderer.domElement.addEventListener('pointerdown', onFocusPointer)
+    renderer.domElement.addEventListener('wheel', onFocusWheel, { passive: true })
+    window.addEventListener('keydown', onFocusKeyDown)
 
     // ---- animation ----
     let CLOCK_DELTA = 0.016
     const clock = { last: performance.now() }
+    const _birdNext = new THREE.Vector3()
+    const _orcaNext = new THREE.Vector3()
+
+    function spawnShootingStar() {
+      const s = shootingStars[shootingCursor++ % shootingStars.length]
+      const az = -Math.PI * 0.75 + Math.random() * Math.PI * 0.5
+      const el = 0.35 + Math.random() * 0.45
+      s.sprite.position.set(Math.cos(el) * Math.cos(az) * 380, Math.sin(el) * 360, Math.cos(el) * Math.sin(az) * 380)
+      s.vel.set(60 + Math.random() * 70, -28 - Math.random() * 26, -30 - Math.random() * 30)
+      s.max = 0.8 + Math.random() * 0.4
+      s.life = 0
+      s.mat.opacity = 0
+      s.mat.rotation = 0.55
+      s.sprite.scale.set(17, 0.6, 1)
+      s.sprite.visible = true
+      s.active = true
+    }
+
+    function updateSky(elapsed, delta) {
+      if (starSkyMat) starSkyMat.uniforms.uTime.value = elapsed
+      if (waterMat) waterMat.uniforms.uTime.value = elapsed
+      for (const m of auroraMats) m.uniforms.uTime.value = elapsed
+      if (auroraGroup) auroraGroup.rotation.y = Math.sin(elapsed * 0.016) * 0.1
+
+      shootingTimer -= delta
+      if (shootingTimer <= 0) {
+        spawnShootingStar()
+        shootingTimer = 6 + Math.random() * 9
+      }
+      for (const s of shootingStars) {
+        if (!s.active) continue
+        s.life += delta
+        const t = s.life / s.max
+        s.sprite.position.addScaledVector(s.vel, delta)
+        s.mat.opacity = Math.sin(Math.min(1, t) * Math.PI) * 0.9
+        if (t >= 1) {
+          s.active = false
+          s.sprite.visible = false
+        }
+      }
+    }
 
     function updateSnow(elapsed, delta) {
       if (!snowPts) return
       const arr = snowPts.geometry.attributes.position.array
       for (let i = 0; i < arr.length; i += 3) {
-        arr[i + 1] -= delta * (1.1 + (i % 7) * 0.12)
-        arr[i] += Math.sin(elapsed * 0.7 + i * 0.31) * delta * 0.5 + delta * 0.35
-        if (arr[i + 1] < -0.5) {
-          arr[i] = (Math.random() - 0.5) * 160
-          arr[i + 1] = 36 + Math.random() * 4
-          arr[i + 2] = (Math.random() - 0.5) * 160
+        arr[i + 1] -= delta * (1.15 + (i % 9) * 0.13)
+        arr[i] += Math.sin(elapsed * 0.6 + i * 0.27) * delta * 0.35 + delta * 0.55
+        arr[i + 2] += Math.cos(elapsed * 0.45 + i * 0.19) * delta * 0.22
+        if (arr[i + 1] < -1) {
+          arr[i] = -75 + Math.random() * 160
+          arr[i + 1] = 34 + Math.random() * 5
+          arr[i + 2] = -60 + Math.random() * 160
         }
+        if (arr[i] > 92) arr[i] = -75
+        if (arr[i] < -80) arr[i] = 88
       }
       snowPts.geometry.attributes.position.needsUpdate = true
     }
 
-    function updateAurora(elapsed) {
-      if (!auroraGroup) return
-      for (const child of auroraGroup.children) {
-        child.material.uniforms.uTime.value = elapsed
+    function updateMist(elapsed) {
+      for (const w of wisps) {
+        if (w.lead) {
+          w.sprite.position.x = fjordCenterX(w.baseZ) + Math.sin(elapsed * w.speed + w.phase) * w.amp
+          w.sprite.position.z = w.baseZ + Math.cos(elapsed * w.speed * 0.7 + w.phase) * 2.6
+          w.sprite.position.y = w.baseY + Math.sin(elapsed * 0.4 + w.phase) * 0.25
+        } else {
+          w.sprite.position.x = w.baseX + Math.sin(elapsed * w.speed + w.phase) * w.amp
+          w.sprite.position.z = w.baseZ + Math.cos(elapsed * w.speed * 0.7 + w.phase) * w.amp * 0.45
+          w.sprite.position.y = w.baseY + Math.sin(elapsed * 0.35 + w.phase) * 0.35
+        }
+        w.sprite.material.opacity = w.baseOp * (0.82 + 0.18 * Math.sin(elapsed * 0.4 + w.phase))
       }
-      auroraGroup.rotation.y = Math.sin(elapsed * 0.02) * 0.12
     }
 
     function updateIce(elapsed, delta) {
       for (const ib of icebergs) {
-        const bob = Math.sin(elapsed * 0.35 + ib.phase) * ib.bobAmp
+        const bob = Math.sin(elapsed * 0.32 + ib.phase) * ib.bobAmp
         ib.mesh.position.y = ib.baseY + bob
         ib.ghost.position.y = ib.ghostBaseY + bob
         ib.mesh.rotation.y += delta * ib.rotSp
       }
-      for (const p of packIce) {
-        p.mesh.position.y = WATER_Y + 0.05 + Math.sin(elapsed * 0.3 + p.phase) * 0.06
+      if (floeIM && floeDummy) {
+        for (let i = 0; i < floatingIce.length; i++) {
+          const f = floatingIce[i]
+          const x = f.baseX + Math.sin(elapsed * 0.18 + f.phase) * 0.35 + Math.sin(elapsed * 0.07 + f.phase * 2) * 0.55
+          floeDummy.position.set(x, floeBaseY + Math.sin(elapsed * 0.6 + f.phase) * 0.035, f.z)
+          floeDummy.rotation.set(0, f.rot + Math.sin(elapsed * 0.12 + f.phase) * 0.09, 0)
+          floeDummy.scale.set(f.sx, f.sy, f.sz)
+          floeDummy.updateMatrix()
+          floeIM.setMatrixAt(i, floeDummy.matrix)
+        }
+        floeIM.instanceMatrix.needsUpdate = true
       }
+      sealFloeGroup.position.y = sealFloeBaseY + Math.sin(elapsed * 0.45) * 0.045
     }
 
-    function updateCamp(elapsed) {
-      if (fireLight) {
-        fireLight.intensity = 5 + Math.sin(elapsed * 11.3) * 1.3 + Math.sin(elapsed * 23.7) * 0.9
+    function updateCamp(elapsed, delta) {
+      if (fireLight) fireLight.intensity = 12 + Math.sin(elapsed * 11.3) * 2.4 + Math.sin(elapsed * 23.7) * 1.3
+      if (caveLight) caveLight.intensity = 22 + Math.sin(elapsed * 1.3) * 3 + Math.sin(elapsed * 4.1) * 1.5
+      if (cabin?.porchLight) cabin.porchLight.intensity = 10 + Math.sin(elapsed * 7.3) * 0.9 + Math.sin(elapsed * 15.7) * 0.5
+      if (dome?.interiorLight) dome.interiorLight.intensity = 17 + Math.sin(elapsed * 1.7) * 2
+      if (radar) {
+        radar.spin.rotation.y += delta * 1.6
+        if (radarBeaconMat) {
+          radarBeaconMat.emissiveIntensity = 0.25 + 2.7 * Math.pow(Math.max(0, Math.sin(elapsed * 2.4)), 6)
+        }
       }
       for (let i = 0; i < flames.length; i++) {
         const f = flames[i]
-        f.scale.y = 0.75 + 0.3 * Math.sin(elapsed * 9 + i * 2.1) + 0.18 * Math.sin(elapsed * 17.3 + i)
-        f.material.opacity = 0.7 + 0.2 * Math.sin(elapsed * 13 + i * 1.7)
+        f.scale.set(
+          0.85 + 0.15 * Math.sin(elapsed * 9 + i * 2.1),
+          0.7 + 0.35 * Math.sin(elapsed * 9 + i * 2.1) + 0.2 * Math.sin(elapsed * 17.3 + i * 1.7),
+          0.85 + 0.15 * Math.cos(elapsed * 8 + i * 1.3)
+        )
+        f.material.opacity = 0.68 + 0.22 * Math.sin(elapsed * 13 + i * 1.7)
+      }
+      for (const h of lanternHalos) {
+        h.mat.opacity = h.base * (0.88 + 0.12 * Math.sin(elapsed * h.speed + h.phase)) + 0.035 * Math.sin(elapsed * 13.7 + h.phase * 2)
       }
       for (const s of smokes) {
-        const f = (elapsed * 0.22 + s.phase) % 1
-        s.sprite.position.y = s.baseY + f * 3.4
-        s.sprite.position.x = s.baseX + f * 0.9 + Math.sin(elapsed * 0.5 + s.phase * 9) * 0.25
-        const sc = 0.5 + f * 2.4
+        const f = (elapsed * 0.19 + s.phase) % 1
+        s.sprite.position.set(
+          s.base.x + s.driftX * f + Math.sin(elapsed * 0.55 + f * 7 + s.phase * 10) * 0.28,
+          s.base.y + s.rise * f,
+          s.base.z + s.driftZ * f + Math.cos(elapsed * 0.45 + f * 5 + s.phase * 9) * 0.2
+        )
+        const sc = s.startScale + s.grow * Math.pow(f, 1.15)
         s.sprite.scale.set(sc, sc, 1)
-        s.sprite.material.opacity = 0.26 * (1 - f)
+        s.sprite.material.opacity = s.maxOp * Math.sin(Math.PI * f)
+      }
+    }
+
+    function updateOrcas(elapsed) {
+      const SPAN = 126
+      const Z_MAX = 88
+      for (const o of orcas) {
+        const p = elapsed * o.speed + o.homeOffset
+        const z = Z_MAX - (((p % SPAN) + SPAN) % SPAN)
+        const edge = sstepJS(-38, -28, z) * (1 - sstepJS(78, 88, z))
+        const wave = Math.sin(elapsed * 0.46 + o.phase)
+        const y = WATER_Y + 0.36 + wave * 0.48 - (1 - edge) * 3.2
+        const x = fjordCenterX(z) + o.lane
+        _orcaNext.set(fjordCenterX(z - 1.6) + o.lane, y, z - 1.6)
+        o.group.position.set(x, y, z)
+        o.group.lookAt(_orcaNext)
+        o.group.rotateX(Math.cos(elapsed * 0.46 + o.phase) * 0.12)
+        o.tail.rotation.x = Math.sin(elapsed * 2.5 + o.phase) * 0.25
       }
     }
 
     function faceToward(obj, a, lerp) {
-      // animals face +X locally: world forward = (cos yaw, 0, -sin yaw)
       const dx = a.target.x - a.pos.x
       const dz = a.target.z - a.pos.z
       const desired = Math.atan2(-dz, dx)
@@ -2013,13 +3840,10 @@ export function useArcticScene(containerRef) {
     function walkLegs(legs, phase) {
       legs.forEach((leg, i) => {
         const p = i % 4 === 0 || i % 4 === 3 ? phase : phase + Math.PI
-        // animals face +X: swing around Z so feet track forward/back
         leg.rotation.z = Math.sin(p) * 0.4
       })
     }
 
-    // two-joint gait for bear/reindeer: diagonal pairs swing at the hip, the
-    // lower leg counter-bends (front knee flexes, hind hock kicks back)
     function gait2(legs, phase) {
       legs.forEach((leg, i) => {
         const ud = leg.userData
@@ -2058,14 +3882,14 @@ export function useArcticScene(containerRef) {
           bear.earR.rotation.y = -tw * 0.7
           if (bear.idle <= 0) {
             bear.state = 'walk'
-            pickDryTarget(bear, 55)
+            pickDryTarget(bear, 42)
           }
         } else {
           const moving = stepToward(bear, delta, 1.4, SAFE_H)
           if (!moving) {
             bear.state = 'idle'
             bear.idle = 2.5 + Math.random() * 3
-            pickDryTarget(bear, 55)
+            pickDryTarget(bear, 42)
           } else {
             bear.group.position.copy(bear.pos)
             faceToward(bear.group, bear, 3)
@@ -2087,14 +3911,14 @@ export function useArcticScene(containerRef) {
           fox.tail.rotation.x = Math.sin(elapsed * 3 + fox.phase) * 0.2
           if (fox.idle <= 0) {
             fox.state = 'dash'
-            pickDryTarget(fox, 48)
+            pickDryTarget(fox, 32)
           }
         } else {
           const moving = stepToward(fox, delta, 5.5, SAFE_H)
           if (!moving) {
             fox.state = 'idle'
             fox.idle = 0.8 + Math.random() * 2.5
-            pickDryTarget(fox, 48)
+            pickDryTarget(fox, 32)
           } else {
             fox.group.position.copy(fox.pos)
             faceToward(fox.group, fox, 6)
@@ -2123,14 +3947,14 @@ export function useArcticScene(containerRef) {
           r.earR.rotation.y = -Math.sin(elapsed * 0.9 + r.seed + 0.7) * 0.06 + tw * 0.6
           if (r.idle <= 0) {
             r.state = 'walk'
-            pickDryTarget(r, 60)
+            pickDryTarget(r, 38)
           }
         } else {
           const moving = stepToward(r, delta, r.speed, SAFE_H)
           if (!moving) {
             r.state = 'idle'
             r.idle = 3 + Math.random() * 4
-            pickDryTarget(r, 60)
+            pickDryTarget(r, 38)
           } else {
             r.group.position.copy(r.pos)
             faceToward(r.group, r, 2.5)
@@ -2145,6 +3969,44 @@ export function useArcticScene(containerRef) {
           }
         }
       }
+
+      // perched owls: slow scanning + occasional sharp glance
+      for (const o of perchedOwls) {
+        const snap = Math.pow(Math.max(0, Math.sin(elapsed * 0.19 + o.phase)), 10) * Math.sign(Math.sin(elapsed * 0.27 + o.phase))
+        o.head.rotation.y = Math.sin(elapsed * 0.42 + o.phase) * 0.38 + snap * 0.7
+        o.head.rotation.z = Math.sin(elapsed * 0.7 + o.phase) * 0.06
+        o.tail.rotation.z = 0.15 + Math.sin(elapsed * 1.2 + o.phase) * 0.05
+      }
+      // flying owls
+      for (const o of flyingOwls) {
+        const a = elapsed * o.speed * o.dir + o.phase
+        const px = o.cx + Math.cos(a) * o.rx
+        const pz = o.cz + Math.sin(a) * o.rz
+        const py = o.y + Math.sin(elapsed * 0.37 + o.phase) * 1.7
+        const a2 = a + 0.035 * o.dir
+        _birdNext.set(
+          o.cx + Math.cos(a2) * o.rx,
+          py + Math.cos(elapsed * 0.37 + o.phase) * 0.35,
+          o.cz + Math.sin(a2) * o.rz
+        )
+        o.group.position.set(px, py, pz)
+        o.group.lookAt(_birdNext)
+        o.group.rotateZ(-o.dir * 0.28)
+        const flap = Math.sin(elapsed * 7.2 + o.phase)
+        o.wingR.rotation.x = -flap * 0.62
+        o.wingL.rotation.x = flap * 0.62
+        o.head.rotation.x = Math.sin(elapsed * 7.2 + o.phase) * 0.04
+        o.tail.rotation.z = 0.15 + Math.sin(elapsed * 3.6 + o.phase) * 0.05
+      }
+      // seals on the pan ice
+      for (const s of seals) {
+        const dip = Math.pow(Math.max(0, Math.sin(elapsed * 0.23 + s.phase)), 6)
+        s.head.rotation.y = Math.sin(elapsed * 0.38 + s.phase) * 0.5 + Math.sin(elapsed * 0.13 + s.phase * 2) * 0.25
+        s.head.rotation.x = 0.05 + dip * 0.32
+        s.head.position.y = 0.46 - dip * 0.13 + Math.sin(elapsed * 1.1 + s.phase) * 0.012
+        s.tail.rotation.y = Math.sin(elapsed * 1.9 + s.phase) * 0.3
+        s.tail.rotation.x = Math.sin(elapsed * 0.9 + s.phase) * 0.08
+      }
     }
 
     function animate() {
@@ -2155,23 +4017,50 @@ export function useArcticScene(containerRef) {
       clock.last = now
       const elapsed = clock.last / 1000
 
-      orbit.autoRotate = autoRotate.value
-      if (waterMat) waterMat.uniforms.uTime.value = elapsed
+      orbit.autoRotate = autoRotate.value && !camAnim.tween
+      updateSky(elapsed, CLOCK_DELTA)
       updateSnow(elapsed, CLOCK_DELTA)
-      updateAurora(elapsed)
+      updateMist(elapsed)
       updateIce(elapsed, CLOCK_DELTA)
-      updateCamp(elapsed)
+      updateCamp(elapsed, CLOCK_DELTA)
+      updateOrcas(elapsed)
       updateAnimals(elapsed, CLOCK_DELTA)
       orbit.update()
-      renderer.render(scene, camera)
+      updateCameraFocus(CLOCK_DELTA)
+      composer.render()
     }
     animate()
+
+    const onResize = () => {
+      const w = container.clientWidth
+      const h = container.clientHeight
+      const curDpr = Math.min(window.devicePixelRatio, 2)
+      camera.aspect = w / h
+      camera.fov = camera.aspect < 1 ? 66 : 56
+      camera.updateProjectionMatrix()
+      renderer.setPixelRatio(curDpr)
+      renderer.setSize(w, h)
+      composer.setPixelRatio(curDpr)
+      composer.setSize(w, h)
+      if (starSkyMat) starSkyMat.uniforms.uPixelRatio.value = curDpr
+      if (snowParticleMat) snowParticleMat.uniforms.uPixelRatio.value = curDpr
+    }
+    window.addEventListener('resize', onResize)
+
+    dispose.onCleanup = () => {
+      window.removeEventListener('resize', onResize)
+      renderer.domElement.removeEventListener('pointerdown', onFocusPointer)
+      renderer.domElement.removeEventListener('wheel', onFocusWheel)
+      window.removeEventListener('keydown', onFocusKeyDown)
+    }
   }
 
   function dispose() {
     disposed = true
     cancelAnimationFrame(frame)
     dispose.onCleanup?.()
+    dispose.onCleanup = null
+    focusController = null
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
@@ -2180,10 +4069,14 @@ export function useArcticScene(containerRef) {
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
       for (const m of mats) m?.dispose?.()
     })
+    composer?.passes?.slice().forEach((pass) => pass.dispose?.())
+    composer?.dispose?.()
+    composer = null
+    bloomPass = null
     for (const t of texAssets) t.dispose()
     renderer?.dispose()
     renderer = scene = camera = orbit = null
   }
 
-  return { init, dispose, autoRotate, toggleAutoRotate }
+  return { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey }
 }
