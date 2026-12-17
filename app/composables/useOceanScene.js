@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { Reflector } from 'three/addons/objects/Reflector.js'
 import { useCameraMove } from './useCameraMove'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
@@ -54,10 +55,13 @@ function floorHeight(x, z) {
 
 const WATER_VERT = /* glsl */ `
 uniform float uTime;
+uniform mat4 uReflectionMatrix;
 varying vec3 vWorldPos;
 varying vec3 vNormalW;
+varying vec4 vReflUv;
 void main() {
   vec3 pos = position;
+  vReflUv = uReflectionMatrix * vec4(position, 1.0);
   float h = 0.0;
   float dhx = 0.0;
   float dhz = 0.0;
@@ -95,8 +99,10 @@ uniform vec3 uDeep;
 uniform vec3 uShallow;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
+uniform sampler2D tReflection;
 varying vec3 vWorldPos;
 varying vec3 vNormalW;
+varying vec4 vReflUv;
 void main() {
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 N = normalize(vNormalW);
@@ -125,6 +131,13 @@ void main() {
   foam *= foamStreak;
   col = mix(col, vec3(1.0, 0.95, 0.88), foam * 0.55);
   float edge = 1.0 - smoothstep(62.0, 88.0, d);
+  // planar Reflector sample, perturbed by the wave normal so silhouettes ripple
+  vec2 ruv = vReflUv.xy / max(vReflUv.w, 1e-4) + N.xz * 0.035;
+  vec3 refl = texture2D(tReflection, clamp(ruv, 0.002, 0.998)).rgb;
+  float inView = step(0.002, ruv.x) * step(ruv.x, 0.998) * step(0.002, ruv.y) * step(ruv.y, 0.998);
+  float reflWeight = clamp(fres * 0.75 + 0.1, 0.0, 0.5);
+  reflWeight *= edge * inView * (1.0 - shallow * 0.6) * (1.0 - foam * 0.75);
+  col = mix(col, refl * vec3(0.86, 0.80, 0.72), reflWeight);
   float alpha = clamp((0.55 + fres * 0.2 + foam * 0.3) * edge, 0.0, 0.94);
   gl_FragColor = vec4(col, alpha);
 }
@@ -2783,6 +2796,7 @@ export function useOceanScene(containerRef) {
   let beamGroup = null
   let lampLight = null
   let waterMat = null
+  let waterReflector = null
   let shoreFoamMat = null
   let dock = null
   let hut = null
@@ -2946,26 +2960,49 @@ export function useOceanScene(containerRef) {
       scene.add(floor)
     }
 
-    // ---- water surface ----
-    waterMat = new THREE.ShaderMaterial({
-      vertexShader: WATER_VERT,
-      fragmentShader: WATER_FRAG,
-      uniforms: {
-        uTime: { value: 0 },
-        uDeep: { value: new THREE.Color(0x0d4658) },
-        uShallow: { value: new THREE.Color(0x1c838a) },
-        uSunDir: { value: SUN_DIR },
-        uSunColor: { value: new THREE.Color(0xffc890) }
-      },
-      transparent: true,
-      side: THREE.DoubleSide,
-      depthWrite: false
-    })
+    // ---- water surface + planar reflection ----
+    // Hidden Reflector mesh renders the mirrored scene into its render target; the visible
+    // water shader samples that target, so the underwater reef/floor stays visible through it.
     {
+      const mirrorGeo = new THREE.PlaneGeometry(170, 170)
+      mirrorGeo.rotateX(-Math.PI / 2)
+      const mirror = new Reflector(mirrorGeo, {
+        clipBias: 0.003,
+        textureWidth: 1024,
+        textureHeight: 1024,
+        color: 0xffffff
+      })
+      mirror.position.set(0, WATER_Y, 0)
+      mirror.material.colorWrite = false
+      mirror.material.depthWrite = false
+      mirror.frustumCulled = false
+      scene.add(mirror)
+      waterReflector = mirror
+      camera.layers.enable(1)
+      mirror.getReflectionCamera(camera).layers.set(0)
+
+      waterMat = new THREE.ShaderMaterial({
+        vertexShader: WATER_VERT,
+        fragmentShader: WATER_FRAG,
+        uniforms: {
+          uTime: { value: 0 },
+          uDeep: { value: new THREE.Color(0x0d4658) },
+          uShallow: { value: new THREE.Color(0x1c838a) },
+          uSunDir: { value: SUN_DIR },
+          uSunColor: { value: new THREE.Color(0xffc890) },
+          uReflectionMatrix: mirror.material.uniforms.textureMatrix,
+          tReflection: { value: mirror.getRenderTarget().texture }
+        },
+        transparent: true,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      })
+
       const geo = new THREE.PlaneGeometry(170, 170, 72, 72)
       geo.rotateX(-Math.PI / 2)
       const water = new THREE.Mesh(geo, waterMat)
       water.position.y = WATER_Y
+      water.layers.set(1) // never rendered inside its own mirror pass
       scene.add(water)
     }
 
@@ -2992,6 +3029,7 @@ export function useOceanScene(containerRef) {
       foam.rotation.x = Math.PI / 2
       foam.scale.set(1, 0.5, 1)
       foam.position.y = -0.02
+      foam.layers.set(1) // flat water decal: main camera only, not mirrored
       scene.add(foam)
       shoreFoamMat = foamMat
 
@@ -4189,6 +4227,8 @@ export function useOceanScene(containerRef) {
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
+    waterReflector?.dispose()
+    waterReflector = null
     scene.traverse((obj) => {
       if (obj.geometry) obj.geometry.dispose()
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
