@@ -3779,9 +3779,13 @@ export function useOceanScene(containerRef) {
 
       orbit.update()
       updateCameraFocusRef?.(CLOCK_DELTA)
-      // keep the orbit camera above the waterline / island canopy so it can't dip under the world
+      // keep the orbit camera above the waterline / island canopy so it can't dip under the world;
+      // re-aim after lifting because OrbitControls' lookAt used the pre-clamp position
       const camFloor = Math.max(WATER_Y + 1.05, islandTopY(Math.hypot(camera.position.x, camera.position.z)) + 0.9)
-      if (camera.position.y < camFloor) camera.position.y = camFloor
+      if (camera.position.y < camFloor) {
+        camera.position.y = camFloor
+        camera.lookAt(orbit.target)
+      }
       composer.render()
     }
     animate()
