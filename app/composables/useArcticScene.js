@@ -4046,6 +4046,9 @@ export function useArcticScene(containerRef) {
       updateAnimals(elapsed, CLOCK_DELTA)
       orbit.update()
       updateCameraFocus(CLOCK_DELTA)
+      // keep the orbit camera above the fjord water and snow slopes so it can't dip under the world
+      const camFloor = Math.max(WATER_Y + 1.05, getGround(camera.position.x, camera.position.z) + 1.15)
+      if (camera.position.y < camFloor) camera.position.y = camFloor
       composer.render()
     }
     animate()
