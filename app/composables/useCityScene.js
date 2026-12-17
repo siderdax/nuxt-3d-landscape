@@ -1155,6 +1155,695 @@ function makeTruck(wheelGeo, wheelMat) {
   return { group: g, wheels }
 }
 
+// ---------- detailed building kit (tiled facades + shop displays + billboards) ----------
+
+const FACADE_TILE_W = 3.4
+const FACADE_TILE_H = 6.4
+
+const FACADE_STYLES = [
+  {
+    kind: 'glass', base: '#31445f', wall: '#243247', frame: '#0c141f',
+    glassMid: '#15364f', litA: '#dc9a52', litB: '#ffe0b0', lit: 0.46,
+    coolA: '#63b2e6', coolB: '#d4f2ff',
+    trim: [0.17, 0.22, 0.3], accent: [0.24, 0.78, 1.0], metal: [0.24, 0.29, 0.36],
+    neon: [[0.22, 1.55, 2.0], [1.7, 0.45, 1.35], [0.3, 0.85, 2.2]]
+  },
+  {
+    kind: 'warm', base: '#57525a', wall: '#463f48', frame: '#151110',
+    glassMid: '#172c3a', litA: '#e09648', litB: '#ffdca6', lit: 0.48,
+    coolA: '#6b9cbc', coolB: '#c9e4f2',
+    trim: [0.26, 0.22, 0.2], accent: [1.0, 0.56, 0.26], metal: [0.2, 0.19, 0.19],
+    neon: [[1.9, 0.86, 0.3], [1.6, 1.15, 0.65], [1.65, 0.4, 1.0]]
+  },
+  {
+    kind: 'teal', base: '#23484e', wall: '#193338', frame: '#091317',
+    glassMid: '#133c45', litA: '#8fd6c2', litB: '#d8fff0', lit: 0.44,
+    coolA: '#3fa99a', coolB: '#b0f0e4',
+    trim: [0.12, 0.26, 0.29], accent: [0.14, 0.88, 0.84], metal: [0.16, 0.28, 0.31],
+    neon: [[0.22, 1.75, 1.45], [0.25, 1.2, 2.0], [1.1, 0.42, 2.0]]
+  },
+  {
+    kind: 'deco', base: '#55504a', wall: '#433e38', frame: '#17130f',
+    glassMid: '#193242', litA: '#dc9946', litB: '#ffd594', lit: 0.46,
+    coolA: '#6e4f38', coolB: '#a37952',
+    trim: [0.3, 0.26, 0.2], accent: [1.35, 0.66, 0.25], metal: [0.27, 0.24, 0.2],
+    neon: [[2.0, 1.15, 0.34], [2.1, 0.64, 0.25], [0.25, 1.35, 1.75]]
+  },
+  {
+    kind: 'brick', base: '#64392e', wall: '#562e24', frame: '#160f0c',
+    glassMid: '#162c39', litA: '#dc9044', litB: '#ffd092', lit: 0.42,
+    coolA: '#5d8099', coolB: '#b2cedd',
+    trim: [0.24, 0.17, 0.14], accent: [1.3, 0.45, 0.25], metal: [0.14, 0.13, 0.12],
+    neon: [[1.9, 0.72, 0.3], [1.9, 0.32, 0.26], [0.3, 1.1, 1.5]]
+  },
+  {
+    kind: 'factory', base: '#4e565e', wall: '#3c444b', frame: '#14181c',
+    glassMid: '#1b343c', litA: '#98bca9', litB: '#d4ead8', lit: 0.38,
+    coolA: '#4c7886', coolB: '#a2c8d2',
+    trim: [0.2, 0.22, 0.25], accent: [0.95, 0.62, 0.26], metal: [0.22, 0.25, 0.28],
+    neon: [[1.8, 0.75, 0.25], [0.4, 1.35, 0.55], [0.25, 1.0, 1.4]]
+  }
+]
+
+function cityRand(seed) {
+  let s = seed >>> 0
+  return () => {
+    s = (s + 0x6D2B79F5) >>> 0
+    let t = Math.imul(s ^ (s >>> 15), 1 | s)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function hexRgba(hex, a = 1) {
+  const h = hex.replace('#', '')
+  const n = parseInt(h.length === 3 ? h.split('').map((x) => x + x).join('') : h, 16)
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`
+}
+
+function makeKitTexture(canvas, repeat = true, aniso = 8) {
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = aniso
+  if (repeat) tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+  return tex
+}
+
+// 256x256 tile = 2 window bays x 2 floors. Vertically/horizontally tileable.
+function makeFacadeTile(styleIdx, variant) {
+  const style = FACADE_STYLES[styleIdx]
+  const kind = style.kind
+  const rnd = cityRand(1301 + styleIdx * 733 + variant * 977)
+  const S = 256
+  const c = document.createElement('canvas')
+  c.width = c.height = S
+  const ctx = c.getContext('2d')
+  const gC = document.createElement('canvas')
+  gC.width = gC.height = S
+  const gctx = gC.getContext('2d')
+
+  ctx.fillStyle = style.base
+  ctx.fillRect(0, 0, S, S)
+  gctx.fillStyle = '#000000'
+  gctx.fillRect(0, 0, S, S)
+
+  const windowFrame = (x, y, w, h, mullionsX = 1, mullionsY = 1) => {
+    ctx.strokeStyle = style.frame
+    ctx.lineWidth = 4
+    ctx.strokeRect(x + 2, y + 2, w - 4, h - 4)
+    ctx.lineWidth = 2
+    for (let i = 1; i <= mullionsX; i++) {
+      const mx = x + (w * i) / (mullionsX + 1)
+      ctx.beginPath(); ctx.moveTo(mx, y + 2); ctx.lineTo(mx, y + h - 2); ctx.stroke()
+    }
+    for (let i = 1; i <= mullionsY; i++) {
+      const my = y + (h * i) / (mullionsY + 1)
+      ctx.beginPath(); ctx.moveTo(x + 2, my); ctx.lineTo(x + w - 2, my); ctx.stroke()
+    }
+  }
+
+  const litWindow = (x, y, w, h, lit, opts = {}) => {
+    const curtains = opts.curtains ?? rnd() < 0.6
+    const blinds = opts.blinds ?? rnd() < 0.35
+    const useCool = lit && style.coolA && rnd() < (kind === 'glass' || kind === 'teal' ? 0.46 : 0.2)
+    const winA = useCool ? style.coolA : style.litA
+    const winB = useCool ? style.coolB : style.litB
+    ctx.fillStyle = style.frame
+    ctx.fillRect(x - 2, y - 2, w + 4, h + 4)
+    const g = ctx.createLinearGradient(x, y, x + w * 0.6, y + h)
+    if (lit) {
+      g.addColorStop(0, winA)
+      g.addColorStop(0.55, winB)
+      g.addColorStop(1, opts.dim ? hexRgba(winA, 0.72) : winA)
+    } else {
+      g.addColorStop(0, '#0a1622')
+      g.addColorStop(0.48, style.glassMid)
+      g.addColorStop(1, '#08121b')
+    }
+    ctx.fillStyle = g
+    ctx.fillRect(x, y, w, h)
+    if (lit) {
+      const gg = gctx.createLinearGradient(x, y, x, y + h)
+      gg.addColorStop(0, winA)
+      gg.addColorStop(0.55, winB)
+      gg.addColorStop(1, winA)
+      gctx.fillStyle = gg
+      gctx.fillRect(x, y, w, h)
+      // ceiling fixture + interior furniture silhouettes
+      ctx.fillStyle = 'rgba(255,255,255,0.6)'
+      ctx.fillRect(x + w * 0.16, y + 4, w * 0.68, 3)
+      gctx.fillStyle = 'rgba(255,255,255,0.72)'
+      gctx.fillRect(x + w * 0.16, y + 4, w * 0.68, 3)
+      ctx.fillStyle = 'rgba(28,18,13,0.36)'
+      if (rnd() < 0.6) ctx.fillRect(x + w * 0.12, y + h * 0.58, w * 0.2, h * 0.42)
+      if (rnd() < 0.5) ctx.fillRect(x + w * 0.56, y + h * 0.66, w * 0.32, h * 0.34)
+      if (rnd() < 0.45) ctx.fillRect(x + w * 0.74, y + h * 0.3, w * 0.14, h * 0.7)
+      // floor shadow in the glow map so the window is not flat
+      const shade = gctx.createLinearGradient(x, y + h * 0.55, x, y + h)
+      shade.addColorStop(0, 'rgba(0,0,0,0)')
+      shade.addColorStop(1, 'rgba(0,0,0,0.28)')
+      gctx.fillStyle = shade
+      gctx.fillRect(x, y + h * 0.55, w, h * 0.45)
+    } else {
+      // sky/neon reflection streaks
+      const rg = ctx.createLinearGradient(x, y, x + w, y + h)
+      rg.addColorStop(0.22, 'rgba(255,255,255,0)')
+      rg.addColorStop(0.37, 'rgba(150,215,255,0.2)')
+      rg.addColorStop(0.47, 'rgba(255,255,255,0.05)')
+      rg.addColorStop(0.62, 'rgba(0,0,0,0)')
+      rg.addColorStop(0.8, 'rgba(255,105,190,0.09)')
+      ctx.fillStyle = rg
+      ctx.fillRect(x, y, w, h)
+      ctx.fillStyle = 'rgba(120,175,215,0.1)'
+      ctx.fillRect(x + w * 0.14, y + h * 0.18, w * 0.24, h * 0.55)
+      // faint interior structure
+      ctx.fillStyle = 'rgba(0,0,0,0.2)'
+      ctx.fillRect(x + w * 0.5, y + h * 0.35, w * 0.3, h * 0.65)
+    }
+    if (curtains) {
+      ctx.fillStyle = lit ? 'rgba(135,62,28,0.45)' : 'rgba(205,210,225,0.16)'
+      ctx.fillRect(x, y, w * 0.2, h)
+      ctx.fillRect(x + w * 0.8, y, w * 0.2, h)
+      ctx.fillStyle = 'rgba(0,0,0,0.25)'
+      for (let i = 0; i < 3; i++) ctx.fillRect(x + 2 + i * (w * 0.065), y, 1.5, h)
+    }
+    if (blinds) {
+      ctx.fillStyle = lit ? 'rgba(60,32,18,0.35)' : 'rgba(200,210,225,0.12)'
+      for (let i = 0; i < Math.floor(h / 7); i++) ctx.fillRect(x + 2, y + 4 + i * 7, w - 4, 2)
+    }
+    windowFrame(x, y, w, h, opts.mx ?? 1, opts.my ?? 1)
+    ctx.fillStyle = 'rgba(255,255,255,0.16)'
+    ctx.fillRect(x, y, w, 2)
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'
+    ctx.fillRect(x - 2, y + h + 2, w + 4, 3)
+  }
+
+  if (kind === 'glass' || kind === 'teal') {
+    // curtain wall: spandrel bands + glass panels
+    ctx.fillStyle = style.wall
+    ctx.fillRect(0, 0, S, S)
+    for (let row = 0; row < 2; row++) {
+      const y0 = row * 128
+      ctx.fillStyle = 'rgba(0,0,0,0.38)'
+      ctx.fillRect(0, y0 + 112, S, 16)
+      ctx.fillStyle = 'rgba(255,255,255,0.09)'
+      ctx.fillRect(0, y0 + 112, S, 2)
+      ctx.fillStyle = 'rgba(0,0,0,0.28)'
+      ctx.fillRect(0, y0, S, 3)
+      for (let col = 0; col < 2; col++) {
+        const x = col * 128 + 8
+        const y = y0 + 12
+        const lit = rnd() < style.lit * (variant === 2 ? 1.08 : 1)
+        litWindow(x, y, 112, 98, lit, {
+          mx: 2, my: 1, curtains: lit ? rnd() < 0.35 : rnd() < 0.25, blinds: rnd() < 0.28
+        })
+        // mullion cap + subtle floor cool glow line
+        ctx.fillStyle = style.frame
+        ctx.fillRect(x + 52, y, 4, 98)
+        if (variant === 2) {
+          // neon vertical accent on tile seam
+          ctx.fillStyle = hexRgba('#25d8ff', 0.8)
+          ctx.fillRect(1, y0 + 5, 3, 118)
+          gctx.fillStyle = style.neon[0].map((v) => v > 1 ? 255 : Math.round(v * 255))
+          gctx.fillStyle = '#35e2ff'
+          gctx.fillRect(1, y0 + 5, 4, 118)
+        }
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.04)'
+      ctx.fillRect(0, y0 + 124, S, 2)
+    }
+    if (kind === 'teal') {
+      const rg = ctx.createLinearGradient(0, 0, S, S)
+      rg.addColorStop(0, 'rgba(70,220,205,0.08)')
+      rg.addColorStop(0.45, 'rgba(0,0,0,0)')
+      rg.addColorStop(1, 'rgba(0,0,0,0.08)')
+      ctx.fillStyle = rg
+      ctx.fillRect(0, 0, S, S)
+    }
+  } else if (kind === 'deco') {
+    ctx.fillStyle = style.wall
+    ctx.fillRect(0, 0, S, S)
+    for (let row = 0; row < 2; row++) {
+      const y0 = row * 128
+      // fluted wall bands
+      for (let x = 0; x < S; x += 16) {
+        ctx.fillStyle = x % 32 === 0 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.11)'
+        ctx.fillRect(x, y0, 6, 30)
+        ctx.fillRect(x, y0 + 98, 6, 30)
+      }
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'
+      ctx.fillRect(0, y0, S, 4)
+      ctx.fillStyle = 'rgba(255,255,255,0.1)'
+      ctx.fillRect(0, y0 + 4, S, 2)
+      // continuous ribbon window band
+      const by = y0 + 34, bh = 60
+      ctx.fillStyle = style.frame
+      ctx.fillRect(0, by - 3, S, bh + 6)
+      for (let p = 0; p < 8; p++) {
+        const px = p * 32 + 2
+        const lit = rnd() < style.lit
+        litWindow(px, by, 28, bh, lit, { mx: 0, my: 1, curtains: rnd() < 0.3, blinds: rnd() < 0.45 })
+      }
+      ctx.fillStyle = style.trimHex || 'rgba(190,160,110,0.35)'
+      ctx.fillRect(0, by - 6, S, 3)
+      ctx.fillRect(0, by + bh + 3, S, 3)
+      // corner pilasters inside tile seam
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'
+      ctx.fillRect(S - 5, y0, 5, 128)
+      ctx.fillStyle = 'rgba(255,255,255,0.09)'
+      ctx.fillRect(0, y0, 3, 128)
+    }
+  } else if (kind === 'warm') {
+    // plaster facade with mottling, ledges and inset windows
+    ctx.fillStyle = style.wall
+    ctx.fillRect(0, 0, S, S)
+    for (let i = 0; i < 28; i++) {
+      const x = rnd() * S, y = rnd() * S, r = 14 + rnd() * 44
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+      g.addColorStop(0, rnd() < 0.5 ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.1)')
+      g.addColorStop(1, 'rgba(0,0,0,0)')
+      ctx.fillStyle = g
+      ctx.fillRect(x - r, y - r, r * 2, r * 2)
+    }
+    for (let y = 0; y < S; y += 4) {
+      ctx.fillStyle = y % 8 === 0 ? 'rgba(255,255,255,0.018)' : 'rgba(0,0,0,0.025)'
+      ctx.fillRect(0, y, S, 1)
+    }
+    for (let row = 0; row < 2; row++) {
+      const y0 = row * 128
+      ctx.fillStyle = 'rgba(0,0,0,0.3)'
+      ctx.fillRect(0, y0, S, 4)
+      ctx.fillStyle = 'rgba(255,255,255,0.1)'
+      ctx.fillRect(0, y0 + 4, S, 2)
+      ctx.fillStyle = 'rgba(0,0,0,0.12)'
+      ctx.fillRect(0, y0 + 116, S, 12)
+      for (let col = 0; col < 2; col++) {
+        const x = col * 128 + 29
+        const y = y0 + 24
+        const lit = rnd() < style.lit
+        // window recess shadow
+        ctx.fillStyle = 'rgba(0,0,0,0.35)'
+        ctx.fillRect(x - 5, y - 5, 80, 94)
+        litWindow(x, y, 70, 84, lit, { mx: 1, my: 1, blinds: rnd() < 0.42 })
+        // stone sill + small AC unit box under some windows
+        ctx.fillStyle = 'rgba(205,200,190,0.42)'
+        ctx.fillRect(x - 8, y + 86, 86, 5)
+        ctx.fillStyle = 'rgba(0,0,0,0.35)'
+        ctx.fillRect(x - 8, y + 91, 86, 2)
+        if (rnd() < 0.28) {
+          ctx.fillStyle = '#737a82'
+          ctx.fillRect(x + 8, y + 92, 30, 15)
+          ctx.fillStyle = 'rgba(20,22,26,0.8)'
+          for (let ly = y + 96; ly < y + 105; ly += 3.5) ctx.fillRect(x + 11, ly, 24, 1.4)
+          ctx.fillStyle = 'rgba(0,0,0,0.18)'
+          ctx.fillRect(x + 12, y + 107, 22, 10)
+        }
+        if (rnd() < 0.2) {
+          ctx.fillStyle = '#5d3d28'
+          ctx.fillRect(x + 42, y + 84, 22, 6)
+          ctx.fillStyle = '#426b3b'
+          ctx.fillRect(x + 45, y + 79, 5, 6)
+          ctx.fillRect(x + 52, y + 77, 6, 8)
+          ctx.fillRect(x + 59, y + 80, 4, 5)
+        }
+      }
+      // drain pipe at tile edge (continuous vertically)
+      ctx.fillStyle = '#2d3136'
+      ctx.fillRect(247, y0, 4, 128)
+      ctx.fillStyle = 'rgba(255,255,255,0.14)'
+      ctx.fillRect(247, y0, 1, 128)
+      ctx.fillStyle = '#191c20'
+      ctx.fillRect(245, y0 + 28, 8, 4)
+      ctx.fillRect(245, y0 + 94, 8, 4)
+    }
+  } else if (kind === 'brick') {
+    // brick courses
+    ctx.fillStyle = style.wall
+    ctx.fillRect(0, 0, S, S)
+    const bh = 8, bw = 22
+    for (let row = 0; row < S / bh; row++) {
+      const off = (row % 2) * (bw / 2)
+      for (let x = -bw; x < S + bw; x += bw) {
+        const bx = x + off
+        const t = rnd()
+        ctx.fillStyle = t < 0.35 ? 'rgba(255,180,135,0.1)' : t < 0.7 ? 'rgba(40,15,10,0.2)' : 'rgba(190,110,80,0.06)'
+        ctx.fillRect(bx + 1, row * bh + 1, bw - 2, bh - 2)
+      }
+      ctx.fillStyle = 'rgba(22,12,10,0.42)'
+      ctx.fillRect(0, row * bh, S, 1)
+      for (let x = 0; x < S + bw; x += bw) {
+        const off2 = (row % 2) * (bw / 2)
+        ctx.fillRect(x + off2, row * bh, 1, bh)
+      }
+    }
+    for (let i = 0; i < 7; i++) {
+      ctx.fillStyle = 'rgba(26,16,12,0.22)'
+      ctx.fillRect(rnd() * S, 0, 3 + rnd() * 6, S)
+    }
+    for (let row = 0; row < 2; row++) {
+      const y0 = row * 128
+      ctx.fillStyle = 'rgba(20,12,10,0.5)'
+      ctx.fillRect(0, y0, S, 4)
+      ctx.fillStyle = 'rgba(225,205,180,0.14)'
+      ctx.fillRect(0, y0 + 4, S, 2)
+      for (let col = 0; col < 2; col++) {
+        const x = col * 128 + 38
+        const y = y0 + 28
+        const lit = rnd() < style.lit
+        // stone lintel + sill
+        ctx.fillStyle = 'rgba(190,180,165,0.32)'
+        ctx.fillRect(x - 8, y - 11, 70, 8)
+        ctx.fillRect(x - 8, y + 74, 70, 6)
+        ctx.fillStyle = 'rgba(0,0,0,0.4)'
+        ctx.fillRect(x - 4, y - 3, 62, 78)
+        litWindow(x, y, 54, 74, lit, { mx: 1, my: 1, curtains: lit ? rnd() < 0.6 : rnd() < 0.35, blinds: rnd() < 0.25 })
+        if (rnd() < 0.3) {
+          ctx.fillStyle = '#6a7078'
+          ctx.fillRect(x + 2, y + 80, 26, 14)
+          ctx.fillStyle = 'rgba(15,17,20,0.8)'
+          for (let ly = y + 84; ly < y + 92; ly += 3.2) ctx.fillRect(x + 5, ly, 20, 1.3)
+        }
+        if (rnd() < 0.22) {
+          ctx.fillStyle = '#5b3d2a'
+          ctx.fillRect(x + 30, y + 72, 20, 6)
+          for (let k = 0; k < 3; k++) {
+            ctx.fillStyle = k % 2 ? '#c84d58' : '#4d7a45'
+            ctx.beginPath()
+            ctx.arc(x + 35 + k * 5.5, y + 69, 3.0, 0, Math.PI * 2)
+            ctx.fill()
+          }
+        }
+      }
+      // iron down pipe + brackets
+      ctx.fillStyle = '#1f1b19'
+      ctx.fillRect(244, y0, 5, 128)
+      ctx.fillStyle = 'rgba(220,220,220,0.15)'
+      ctx.fillRect(244, y0, 1.5, 128)
+      ctx.fillRect(240, y0 + 30, 12, 4)
+      ctx.fillRect(240, y0 + 96, 12, 4)
+    }
+  } else if (kind === 'factory') {
+    // corrugated cladding
+    for (let x = 0; x < S; x += 8) {
+      ctx.fillStyle = 'rgba(255,255,255,0.055)'
+      ctx.fillRect(x, 0, 2, S)
+      ctx.fillStyle = 'rgba(0,0,0,0.18)'
+      ctx.fillRect(x + 4, 0, 2, S)
+    }
+    for (let y = 0; y < S; y += 128) {
+      ctx.fillStyle = 'rgba(0,0,0,0.4)'
+      ctx.fillRect(0, y, S, 5)
+      ctx.fillStyle = 'rgba(255,255,255,0.1)'
+      ctx.fillRect(0, y + 5, S, 2)
+    }
+    for (let i = 0; i < 16; i++) {
+      const x = rnd() * S, y0 = rnd() * S * 0.5, len = 30 + rnd() * 90
+      const g = ctx.createLinearGradient(0, y0, 0, y0 + len)
+      g.addColorStop(0, 'rgba(142,84,44,0.3)')
+      g.addColorStop(1, 'rgba(0,0,0,0)')
+      ctx.fillStyle = g
+      ctx.fillRect(x, y0, 2 + rnd() * 3, len)
+    }
+    for (let row = 0; row < 2; row++) {
+      const y0 = row * 128
+      for (let col = 0; col < 2; col++) {
+        const x = col * 128 + 12, y = y0 + 22, w = 104, h = 34
+        const lit = rnd() < style.lit
+        ctx.fillStyle = style.frame
+        ctx.fillRect(x - 3, y - 3, w + 6, h + 6)
+        ctx.fillStyle = lit ? style.litB : '#10212b'
+        ctx.fillRect(x, y, w, h)
+        if (lit) {
+          gctx.fillStyle = style.litB
+          gctx.fillRect(x, y, w, h)
+          gctx.fillStyle = style.litA
+          gctx.fillRect(x + 4, y + 3, w - 8, 5)
+        }
+        ctx.fillStyle = style.frame
+        for (let mx = x + 17; mx < x + w; mx += 17) ctx.fillRect(mx, y, 2, h)
+        ctx.fillStyle = 'rgba(0,0,0,0.35)'
+        ctx.fillRect(x, y + 15, w, 2)
+        ctx.fillStyle = 'rgba(255,255,255,0.08)'
+        ctx.fillRect(x + 6, y + h - 10, w - 12, 2)
+      }
+      // vents + rivet rows
+      ctx.fillStyle = '#272d33'
+      ctx.fillRect(150, y0 + 78, 54, 28)
+      ctx.fillStyle = 'rgba(0,0,0,0.55)'
+      for (let ly = y0 + 83; ly < y0 + 104; ly += 5) ctx.fillRect(154, ly, 46, 2)
+      ctx.fillStyle = 'rgba(200,220,236,0.35)'
+      for (let rx = 8; rx < S; rx += 32) {
+        ctx.beginPath(); ctx.arc(rx, y0 + 108, 1.8, 0, Math.PI * 2); ctx.fill()
+      }
+    }
+  }
+
+  // shared grime: edge shadow, rain streaks, grain
+  const top = ctx.createLinearGradient(0, 0, 0, 26)
+  top.addColorStop(0, 'rgba(0,0,0,0.3)')
+  top.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = top
+  ctx.fillRect(0, 0, S, 26)
+  const bot = ctx.createLinearGradient(0, S, 0, S - 30)
+  bot.addColorStop(0, 'rgba(0,0,0,0.28)')
+  bot.addColorStop(1, 'rgba(0,0,0,0)')
+  ctx.fillStyle = bot
+  ctx.fillRect(0, S - 30, S, 30)
+  for (let i = 0; i < 12; i++) {
+    const x = rnd() * S
+    const y0 = rnd() * S * 0.6
+    const len = 22 + rnd() * 48
+    const sg = ctx.createLinearGradient(0, y0, 0, y0 + len)
+    sg.addColorStop(0, 'rgba(0,0,0,0.2)')
+    sg.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = sg
+    ctx.fillRect(x, y0, 1.5 + rnd() * 1.5, len)
+  }
+  for (let i = 0; i < 2200; i++) {
+    ctx.fillStyle = rnd() < 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.05)'
+    ctx.fillRect(rnd() * S, rnd() * S, 1, 1)
+  }
+  // variant 2 of glass/deco gets a soft diagonal facade reflection
+  if ((kind === 'glass' || kind === 'teal' || kind === 'deco') && variant === 2) {
+    const rg = ctx.createLinearGradient(0, S, S, 0)
+    rg.addColorStop(0.25, 'rgba(180,230,255,0)')
+    rg.addColorStop(0.45, 'rgba(180,230,255,0.1)')
+    rg.addColorStop(0.55, 'rgba(180,230,255,0)')
+    ctx.fillStyle = rg
+    ctx.fillRect(0, 0, S, S)
+  }
+  return { colorC: c, glowC: gC }
+}
+
+// Shop display windows: 8 distinct interior scenes
+function makeStorefrontDisplayCanvas(variant) {
+  const themes = [
+    { bg: ['#2a1306', '#7a3a10'], accent: '#ffb347', title: 'RAMEN', ink: '#fff2cf' },
+    { bg: ['#071a22', '#0f4c5c'], accent: '#53e6ff', title: '24H', ink: '#d9fbff' },
+    { bg: ['#130a24', '#46205e'], accent: '#ff5ccf', title: 'ARCADE', ink: '#ffe2fb' },
+    { bg: ['#0a2214', '#1e5a34'], accent: '#8dff8a', title: 'MART', ink: '#edffe9' },
+    { bg: ['#24110c', '#7a2f1f'], accent: '#ff8a5c', title: 'CAFE', ink: '#fff0e6' },
+    { bg: ['#0a1430', '#1c3b82'], accent: '#7fb6ff', title: 'TECH', ink: '#e8f2ff' },
+    { bg: ['#2a1a05', '#8a5e12'], accent: '#ffe05a', title: 'BOOKS', ink: '#fff6d8' },
+    { bg: ['#1a0620', '#6a1d50'], accent: '#ff78c8', title: 'CLUB', ink: '#ffe6f5' }
+  ]
+  const t = themes[variant % themes.length]
+  const rnd = cityRand(7000 + variant * 331)
+  const W = 320, H = 144
+  const c = document.createElement('canvas')
+  c.width = W; c.height = H
+  const ctx = c.getContext('2d')
+  const bg = ctx.createLinearGradient(0, 0, 0, H)
+  bg.addColorStop(0, t.bg[0])
+  bg.addColorStop(1, t.bg[1])
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, W, H)
+  // back shelf rows with product shapes
+  for (let row = 0; row < 3; row++) {
+    const y = 20 + row * 30
+    ctx.fillStyle = 'rgba(0,0,0,0.38)'
+    ctx.fillRect(8, y, W - 16, 4)
+    ctx.fillStyle = 'rgba(255,255,255,0.07)'
+    ctx.fillRect(8, y - 2, W - 16, 1)
+    for (let x = 12; x < W - 20; x += 9 + rnd() * 10) {
+      const bh = 8 + rnd() * 16
+      ctx.fillStyle = rnd() < 0.4 ? t.accent : rnd() < 0.5 ? '#f4e4c4' : '#b6c6dc'
+      ctx.globalAlpha = 0.55 + rnd() * 0.35
+      ctx.fillRect(x, y - bh, 4 + rnd() * 5, bh)
+      ctx.globalAlpha = 1
+    }
+  }
+  // counter + silhouettes
+  ctx.fillStyle = 'rgba(8,6,8,0.72)'
+  ctx.fillRect(0, H - 34, W, 34)
+  ctx.fillStyle = 'rgba(255,255,255,0.08)'
+  ctx.fillRect(0, H - 34, W, 3)
+  for (let i = 0; i < 3; i++) {
+    const x = 40 + i * 90 + rnd() * 30
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'
+    ctx.beginPath()
+    ctx.arc(x, H - 56, 7, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillRect(x - 8, H - 50, 16, 20)
+  }
+  // pendant lights
+  for (let i = 0; i < 4; i++) {
+    const x = 34 + i * 76
+    const g = ctx.createRadialGradient(x, 17, 0, x, 17, 26)
+    g.addColorStop(0, hexRgba(t.accent, 0.75))
+    g.addColorStop(1, hexRgba(t.accent, 0))
+    ctx.fillStyle = g
+    ctx.fillRect(x - 26, 0, 52, 48)
+    ctx.fillStyle = t.ink
+    ctx.fillRect(x - 5, 2, 10, 14)
+  }
+  // neon title
+  ctx.font = '900 34px "Arial Black", "DejaVu Sans", sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.shadowColor = t.accent
+  ctx.shadowBlur = 12
+  ctx.fillStyle = t.ink
+  ctx.fillText(t.title, W / 2, 20)
+  ctx.shadowBlur = 0
+  ctx.strokeStyle = hexRgba(t.accent, 0.85)
+  ctx.lineWidth = 5
+  ctx.strokeRect(3, 3, W - 6, H - 6)
+  // glass sheen diagonal
+  const sheen = ctx.createLinearGradient(0, H, W, 0)
+  sheen.addColorStop(0.15, 'rgba(255,255,255,0)')
+  sheen.addColorStop(0.34, 'rgba(220,245,255,0.16)')
+  sheen.addColorStop(0.4, 'rgba(255,255,255,0.03)')
+  sheen.addColorStop(0.55, 'rgba(255,255,255,0)')
+  ctx.fillStyle = sheen
+  ctx.fillRect(0, 0, W, H)
+  return c
+}
+
+function makeBillboardCanvas(variant) {
+  const ads = [
+    { title: 'NOVA', sub: 'NEON DISTRICT', bg: ['#190a32', '#3b1152'], a: '#ff44b2', b: '#38e8ff', ink: '#fff2fb' },
+    { title: 'HYPER', sub: 'LOOP TRANSIT', bg: ['#04202b', '#0a4a5c'], a: '#37e7d2', b: '#ffe25a', ink: '#f0fffb' },
+    { title: 'ZEN-9', sub: 'SYNTH NOODLES', bg: ['#2a1006', '#6c2a0d'], a: '#ff9a3a', b: '#ffe7b0', ink: '#fff4df' },
+    { title: 'ORBIT', sub: 'OFF-WORLD TOURS', bg: ['#101436', '#26308a'], a: '#7b9cff', b: '#ff70c8', ink: '#eef2ff' },
+    { title: 'KITE', sub: 'RIDE THE NIGHT', bg: ['#1d0d10', '#5e1528'], a: '#ff5b72', b: '#ffe073', ink: '#fff1ee' },
+    { title: 'LUMEN', sub: 'ENERGY FOR ALL', bg: ['#0c2610', '#1e5a2a'], a: '#7dff86', b: '#f2ff9a', ink: '#f2ffee' },
+    { title: 'AURA', sub: 'AURORA NIGHTS', bg: ['#1f0a2e', '#4b1b6a'], a: '#c77dff', b: '#59ffd0', ink: '#fbf2ff' },
+    { title: 'HELIX', sub: 'SKYLINE BANK', bg: ['#231a05', '#7a5a10'], a: '#ffd24a', b: '#ff8f3a', ink: '#fff9e6' }
+  ]
+  const ad = ads[variant % ads.length]
+  const W = 512, H = 192
+  const c = document.createElement('canvas')
+  c.width = W; c.height = H
+  const ctx = c.getContext('2d')
+  const rnd = cityRand(9000 + variant * 193)
+  const bg = ctx.createLinearGradient(0, 0, W, H)
+  bg.addColorStop(0, ad.bg[0])
+  bg.addColorStop(1, ad.bg[1])
+  ctx.fillStyle = bg
+  ctx.fillRect(0, 0, W, H)
+  // diagonal shapes
+  ctx.save()
+  ctx.globalAlpha = 0.25
+  ctx.fillStyle = ad.a
+  for (let i = 0; i < 5; i++) {
+    ctx.beginPath()
+    ctx.moveTo(330 + i * 40, H)
+    ctx.lineTo(360 + i * 40, H)
+    ctx.lineTo(420 + i * 40, 0)
+    ctx.lineTo(390 + i * 40, 0)
+    ctx.closePath()
+    ctx.fill()
+  }
+  ctx.restore()
+  // dotted matrix corners
+  for (let i = 0; i < 10; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (rnd() < 0.7) {
+        ctx.fillStyle = hexRgba(j === 1 ? ad.a : ad.b, 0.7)
+        ctx.fillRect(16 + i * 12, 16 + j * 12, 5, 5)
+      }
+    }
+  }
+  // text
+  ctx.textBaseline = 'middle'
+  ctx.font = '900 92px "Arial Black", "DejaVu Sans", sans-serif'
+  ctx.fillStyle = ad.a
+  ctx.shadowColor = ad.a
+  ctx.shadowBlur = 16
+  ctx.fillText(ad.title, 28, 88)
+  ctx.shadowBlur = 0
+  ctx.fillStyle = ad.ink
+  ctx.font = '900 90px "Arial Black", "DejaVu Sans", sans-serif'
+  ctx.globalAlpha = 0.22
+  ctx.fillText(ad.title, 24, 84)
+  ctx.globalAlpha = 1
+  ctx.fillStyle = ad.b
+  ctx.font = '700 27px "Courier New", monospace'
+  ctx.fillText(ad.sub, 34, 148)
+  ctx.fillStyle = ad.ink
+  ctx.font = '700 20px "Courier New", monospace'
+  ctx.fillText('NIGHT LINE  //  24H', 300, 162)
+  // border
+  ctx.lineWidth = 10
+  ctx.strokeStyle = ad.b
+  ctx.strokeRect(5, 5, W - 10, H - 10)
+  ctx.lineWidth = 3
+  ctx.strokeStyle = hexRgba(ad.ink, 0.55)
+  ctx.strokeRect(15, 15, W - 30, H - 30)
+  // scanlines + grain
+  ctx.fillStyle = 'rgba(0,0,0,0.14)'
+  for (let y = 0; y < H; y += 4) ctx.fillRect(0, y, W, 1)
+  return c
+}
+
+function makeAwningCanvas(variant) {
+  const pairs = [
+    ['#b53a3d', '#f2e4cb'], ['#1c7f78', '#eef4e8'], ['#d9a420', '#2b2824'],
+    ['#d9589a', '#fdeaf2'], ['#3f6fbf', '#edf2fb'], ['#4d8a48', '#f0ecd9']
+  ]
+  const [a, b] = pairs[variant % pairs.length]
+  const W = 128, H = 64
+  const c = document.createElement('canvas')
+  c.width = W; c.height = H
+  const ctx = c.getContext('2d')
+  for (let x = 0; x < W; x += 16) {
+    ctx.fillStyle = (x / 16) % 2 ? a : b
+    ctx.fillRect(x, 0, 16, H)
+    ctx.fillStyle = 'rgba(0,0,0,0.14)'
+    ctx.fillRect(x, 0, 2, H)
+    ctx.fillStyle = 'rgba(255,255,255,0.14)'
+    ctx.fillRect(x + 2, 0, 3, H)
+  }
+  const shade = ctx.createLinearGradient(0, 0, 0, H)
+  shade.addColorStop(0, 'rgba(255,255,255,0.16)')
+  shade.addColorStop(0.5, 'rgba(0,0,0,0)')
+  shade.addColorStop(1, 'rgba(0,0,0,0.3)')
+  ctx.fillStyle = shade
+  ctx.fillRect(0, 0, W, H)
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'
+  for (let x = 0; x < W; x += 16) ctx.fillRect(x, H - 5, 16, 5)
+  return c
+}
+
+// Scale a BoxGeometry's UVs per face so a repeating facade tile fits real bay/floor sizes.
+function makeTiledBoxGeometry(w, h, d, tileW, tileH, uOff = 0, vOff = 0) {
+  const geo = new THREE.BoxGeometry(w, h, d)
+  const uv = geo.attributes.uv
+  const sides = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]]
+  for (let f = 0; f < 6; f++) {
+    const uScale = sides[f][0] / tileW
+    const vScale = sides[f][1] / tileH
+    for (let v = 0; v < 4; v++) {
+      const idx = f * 4 + v
+      uv.setXY(idx, uv.getX(idx) * uScale + uOff + f * 0.173, uv.getY(idx) * vScale + vOff + (f === 2 || f === 3 ? 0.31 : 0.11))
+    }
+  }
+  uv.needsUpdate = true
+  geo.clearGroups()
+  return geo
+}
+
 // ---------- scene ----------
 
 export function useCityScene(containerRef) {
@@ -1202,7 +1891,7 @@ export function useCityScene(containerRef) {
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.15
+    renderer.toneMappingExposure = 1.1
     renderer.shadowMap.enabled = true
     renderer.shadowMap.type = THREE.PCFShadowMap
     container.appendChild(renderer.domElement)
@@ -1229,13 +1918,13 @@ export function useCityScene(containerRef) {
     composer.setPixelRatio(dpr)
     composer.setSize(width, height)
     composer.addPass(new RenderPass(scene, camera))
-    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.34, 0.58, 0.86)
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.3, 0.55, 0.88)
     composer.addPass(bloomPass)
     composer.addPass(new OutputPass())
 
     // ---- lights ----
-    scene.add(new THREE.AmbientLight(0x334466, 0.85))
-    scene.add(new THREE.HemisphereLight(0x3a4a6a, 0x181828, 1.05))
+    scene.add(new THREE.AmbientLight(0x334466, 0.98))
+    scene.add(new THREE.HemisphereLight(0x425478, 0x1c1c30, 1.12))
     const moon = new THREE.DirectionalLight(0xa8bcd8, 1.55)
     moon.position.set(-120, 160, 60)
     moon.castShadow = true
@@ -1497,10 +2186,11 @@ export function useCityScene(containerRef) {
           outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
         }
       } else if (key === 'spire') {
-        outTarget.set(0, 16, 13.5)
-        outPos.set(24, 20, 44)
+        // stays inside the airship's orbit so the sky barge can never block the tower
+        outTarget.set(0, 20, 13.5)
+        outPos.set(-22, 46, 30)
         if (aspect < 1) {
-          const pull = 1.22
+          const pull = 1.15
           outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
         }
       } else if (key === 'plaza') {
@@ -1710,176 +2400,708 @@ export function useCityScene(containerRef) {
   // ---------- buildings ----------
 
   function createBuildings() {
-    const roofTex = toTex(makeRoofCanvas())
-    texAssets.push(roofTex)
-    const roofMatBase = new THREE.MeshStandardMaterial({
-      map: roofTex, bumpMap: roofTex, bumpScale: 0.2, roughness: 0.9,
-      emissiveMap: roofTex, emissive: 0xffffff, emissiveIntensity: 0.4
+    const detailMat = new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.68, metalness: 0.2
     })
-    const roofDark = new THREE.MeshStandardMaterial({ color: 0x23252e, roughness: 0.9 })
-    const propMat = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.85, metalness: 0.2 })
-    const basicPropMat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true })
+    const glowDetailMat = new THREE.MeshBasicMaterial({ vertexColors: true })
+
+    // shared facade tile library: 6 styles x 3 variants
+    const facLib = FACADE_STYLES.map((style, si) =>
+      [0, 1, 2].map((v) => {
+        const tile = makeFacadeTile(si, v)
+        const map = makeKitTexture(tile.colorC, true, 8)
+        const glow = makeKitTexture(tile.glowC, true, 8)
+        texAssets.push(map, glow)
+        return { map, glow }
+      })
+    )
+    // shop display interiors, awnings, signs and rooftop billboards
+    const shopMats = Array.from({ length: 8 }, (_, i) => {
+      const tex = toTex(makeStorefrontDisplayCanvas(i))
+      tex.anisotropy = 8
+      texAssets.push(tex)
+      return new THREE.MeshBasicMaterial({ map: tex, color: new THREE.Color().setRGB(1.06, 1.03, 1.0) })
+    })
+    const awningMats = Array.from({ length: 6 }, (_, i) => {
+      const tex = makeKitTexture(makeAwningCanvas(i), false, 4)
+      texAssets.push(tex)
+      return new THREE.MeshStandardMaterial({
+        map: tex, emissiveMap: tex, emissive: 0xffffff, emissiveIntensity: 0.28,
+        roughness: 0.85, side: THREE.DoubleSide
+      })
+    })
+    const signMats = Array.from({ length: 16 }, () => {
+      const tex = toTex(makeSignCanvas())
+      tex.anisotropy = 4
+      texAssets.push(tex)
+      return new THREE.MeshStandardMaterial({
+        map: tex, emissiveMap: tex, emissive: 0xffffff, emissiveIntensity: 1.55, roughness: 0.45
+      })
+    })
+    const billboardMats = Array.from({ length: 8 }, (_, i) => {
+      const tex = makeKitTexture(makeBillboardCanvas(i), false, 8)
+      texAssets.push(tex)
+      return new THREE.MeshBasicMaterial({ map: tex, color: new THREE.Color().setRGB(1.08, 1.04, 1.1) })
+    })
+
+    // small geometry helpers that emit vertex-coloured parts ready for merging
+    const addBox = (list, w, h, d, x, y, z, col, rx = 0, ry = 0, rz = 0) => {
+      const g = new THREE.BoxGeometry(w, h, d)
+      if (rx) g.rotateX(rx)
+      if (ry) g.rotateY(ry)
+      if (rz) g.rotateZ(rz)
+      g.translate(x, y, z)
+      list.push(tintGeo(g, col[0], col[1], col[2]))
+      return g
+    }
+    const addBeam = (list, a, b, thick, col) => {
+      const A = new THREE.Vector3(...a)
+      const B = new THREE.Vector3(...b)
+      const dir = B.clone().sub(A)
+      const len = dir.length()
+      const g = new THREE.BoxGeometry(thick, thick, len)
+      g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir.normalize()))
+      const mid = A.add(B).multiplyScalar(0.5)
+      g.translate(mid.x, mid.y, mid.z)
+      list.push(tintGeo(g, col[0], col[1], col[2]))
+      return g
+    }
+    const addCyl = (list, rTop, rBot, h, x, y, z, col, axis = 'y', seg = 10) => {
+      const g = new THREE.CylinderGeometry(rTop, rBot, h, seg)
+      if (axis === 'x') g.rotateZ(Math.PI / 2)
+      else if (axis === 'z') g.rotateX(Math.PI / 2)
+      g.translate(x, y, z)
+      list.push(tintGeo(g, col[0], col[1], col[2]))
+      return g
+    }
+    const addCone = (list, r, h, x, y, z, col, seg = 8, rx = 0, rz = 0) => {
+      const g = new THREE.ConeGeometry(r, h, seg)
+      if (rx) g.rotateX(rx)
+      if (rz) g.rotateZ(rz)
+      g.translate(x, y, z)
+      list.push(tintGeo(g, col[0], col[1], col[2]))
+      return g
+    }
+    const addSphere = (list, r, x, y, z, col, sx = 1, sy = 1, sz = 1) => {
+      const g = new THREE.SphereGeometry(r, 8, 6)
+      g.scale(sx, sy, sz)
+      g.translate(x, y, z)
+      list.push(tintGeo(g, col[0], col[1], col[2]))
+      return g
+    }
+    const addRing = (list, rIn, rOut, x, y, z, col) => {
+      const g = new THREE.RingGeometry(rIn, rOut, 24)
+      g.rotateX(-Math.PI / 2)
+      g.translate(x, y, z)
+      list.push(tintGeo(g, col[0], col[1], col[2]))
+      return g
+    }
+
+    const COL = {
+      nearBlack: [0.022, 0.027, 0.04], dark: [0.045, 0.052, 0.07],
+      roof: [0.065, 0.075, 0.1], metal: [0.2, 0.24, 0.3], steel: [0.28, 0.32, 0.38],
+      lightSteel: [0.42, 0.46, 0.52], chrome: [0.58, 0.62, 0.68],
+      concrete: [0.28, 0.29, 0.32], lightConc: [0.4, 0.4, 0.42], rust: [0.3, 0.17, 0.1],
+      wood: [0.23, 0.145, 0.08], woodDark: [0.12, 0.075, 0.045],
+      green: [0.08, 0.24, 0.1], greenL: [0.14, 0.36, 0.14], planter: [0.2, 0.13, 0.1],
+      glassDark: [0.035, 0.075, 0.11], skin: [0.05, 0.06, 0.08]
+    }
 
     const makeBuilding = (w, h, d, styleIdx, isFactory, rand, glow) => {
+      const style = FACADE_STYLES[isFactory ? 5 : styleIdx]
+      const kind = style.kind
+      const variant = Math.floor(rand() * 3)
+      const lib = facLib[isFactory ? 5 : styleIdx][variant]
       const g = new THREE.Group()
-      const roofMat = roofMatBase.clone()
-      roofMat.color.multiplyScalar(0.88 + rand() * 0.2)
-      const rows = THREE.MathUtils.clamp(Math.round(h / 3.4), 2, 9)
-      const colsX = THREE.MathUtils.clamp(Math.round(w / 2.3), 3, 6)
-      const colsZ = THREE.MathUtils.clamp(Math.round(d / 2.3), 3, 6)
-      const style = BUILDING_STYLES[styleIdx]
-      const [facCx, glowCx] = makeFacadeCanvases(style, colsX, rows, isFactory)
-      const [facCz, glowCz] = makeFacadeCanvases(style, colsZ, rows, isFactory)
-      const texX = toTex(facCx)
-      const glowX = toTex(glowCx)
-      const texZ = toTex(facCz)
-      const glowZ = toTex(glowCz)
-      texAssets.push(texX, glowX, texZ, glowZ)
-      const facX = new THREE.MeshStandardMaterial({
-        map: texX, bumpMap: texX, bumpScale: 0.05,
-        emissiveMap: glowX, emissive: 0xffffff, emissiveIntensity: glow,
-        color: 0xffffff, roughness: 0.6, metalness: 0.15
-      })
-      const facZ = facX.clone()
-      facZ.map = texZ
-      facZ.bumpMap = texZ
-      facZ.emissiveMap = glowZ
-      // box with 5 faces (bottom skipped) + per-face materials
-      const bodyGeo = new THREE.BoxGeometry(w, h, d)
-      bodyGeo.groups = bodyGeo.groups
-        .filter((grp) => grp.materialIndex !== 3)
-        .map((grp) => ({
-          start: grp.start, count: grp.count, materialIndex: grp.materialIndex > 3 ? grp.materialIndex - 1 : grp.materialIndex
-        }))
-      const body = new THREE.Mesh(bodyGeo, [facX, facX, roofDark, facZ, facZ])
-      body.position.y = h / 2
-      body.castShadow = true
-      body.receiveShadow = true
-      g.add(body)
-      // explicit roof slab: guaranteed visible textured top
-      const slab = new THREE.Mesh(new THREE.BoxGeometry(w, 0.3, d), roofMat)
-      slab.position.y = h + 0.15
-      slab.castShadow = true
-      g.add(slab)
+      const detail = []
+      const glowP = []
+      const shopGeos = []
+      const signGeos = []
+      const accentIndex = Math.floor(rand() * style.neon.length)
+      const accent = style.neon[accentIndex]
+      const accent2 = style.neon[(accentIndex + 1) % style.neon.length]
+      const warmGlow = [1.8, 1.12, 0.52]
 
-      // roof props: hollow parapet frame + AC + water tank + vents (+ stack for factories)
-      const propParts = []
-      {
-        const paraColor = (geo, bright) => {
-          const n = geo.attributes.position.count
-          const col = new Float32Array(n * 3)
-          const faceC = [
-            [0.17, 0.17, 0.21], [0.12, 0.12, 0.15], [bright, bright, bright + 0.04],
-            [0.1, 0.1, 0.13], [0.16, 0.16, 0.2], [0.13, 0.13, 0.16]
-          ]
-          for (let f = 0; f < 6; f++) {
-            for (let v = 0; v < 4; v++) {
-              const i = (f * 4 + v) * 3
-              col[i] = faceC[f][0]
-              col[i + 1] = faceC[f][1]
-              col[i + 2] = faceC[f][2]
+      const facMat = new THREE.MeshStandardMaterial({
+        map: lib.map,
+        emissiveMap: lib.glow,
+        emissive: 0xffffff,
+        emissiveIntensity: glow * (kind === 'glass' || kind === 'teal' ? 0.84 : 0.78),
+        color: new THREE.Color().setScalar(1.0 + rand() * 0.16),
+        roughness: kind === 'glass' || kind === 'teal' ? 0.38 : 0.66,
+        metalness: kind === 'glass' || kind === 'teal' ? 0.42 : 0.14
+      })
+
+      // ---------- massing: stepped tiers ----------
+      const GF = kind === 'factory'
+        ? Math.min(3.4, Math.max(2.0, h * 0.52))
+        : Math.min(3.6, Math.max(2.5, h * 0.34))
+      let fracs
+      let shrinks
+      if (kind === 'factory' || kind === 'brick') {
+        fracs = [1]; shrinks = [0]
+      } else if (h >= 22) {
+        fracs = [0.58, 0.25, 0.17]
+        shrinks = [0, Math.min(1.35, w * 0.11), Math.min(2.35, w * 0.19)]
+      } else if (h >= 13) {
+        fracs = kind === 'deco' ? [0.63, 0.37] : [0.7, 0.3]
+        shrinks = [0, Math.min(1.2, w * 0.12)]
+      } else {
+        fracs = [1]; shrinks = [0]
+      }
+      const tiers = []
+      let yAcc = 0
+      for (let i = 0; i < fracs.length; i++) {
+        const th = h * fracs[i]
+        const tw = Math.max(3.1, w - 2 * shrinks[i])
+        const td = Math.max(3.1, d - 2 * shrinks[i])
+        tiers.push({ y0: yAcc, h: th, w: tw, d: td, top: yAcc + th })
+        yAcc += th
+      }
+      const topTier = tiers[tiers.length - 1]
+
+      const towerGeos = tiers.map((t, ti) => {
+        const geo = makeTiledBoxGeometry(t.w, t.h, t.d, FACADE_TILE_W, FACADE_TILE_H, rand() * 0.6, ti * 0.37 + rand() * 0.3)
+        geo.translate(0, t.y0 + t.h / 2, 0)
+        return geo
+      })
+      const towerMesh = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(towerGeos, false), facMat)
+      towerMesh.castShadow = true
+      towerMesh.receiveShadow = true
+      g.add(towerMesh)
+
+      // ---------- upper-floor architecture on every tier ----------
+      for (let ti = 0; ti < tiers.length; ti++) {
+        const t = tiers[ti]
+        const tw = t.w, td = t.d, th = t.h, y0 = t.y0, yTop = t.top
+        const isTop = ti === tiers.length - 1
+        const trim = style.trim
+        const startArch = ti === 0 ? GF : y0 + 0.25
+
+        // roof / terrace slab + heavy cornice
+        addBox(detail, tw + 0.2, 0.16, td + 0.2, 0, yTop - 0.08, 0, COL.roof)
+        addBox(detail, tw + (isTop ? 0.6 : 0.44), 0.26, td + (isTop ? 0.6 : 0.44), 0, yTop - 0.2, 0, trim)
+        addBox(detail, tw + (isTop ? 0.36 : 0.24), 0.14, td + (isTop ? 0.36 : 0.24), 0, isTop ? yTop - 0.02 : yTop - 0.36, 0, style.metal)
+
+        // horizontal belt courses (aligned to floors)
+        const bandStep = kind === 'deco' ? 3.2 : 6.4
+        let bandY = y0 + bandStep
+        if (ti === 0 && bandY < GF + 0.8) bandY += bandStep
+        let bandCount = 0
+        while (bandY < yTop - 0.75 && bandCount < 8) {
+          addBox(detail, tw + 0.14, 0.11, 0.14, 0, bandY, td / 2 + 0.03, trim)
+          addBox(detail, tw + 0.14, 0.11, 0.14, 0, bandY, -(td / 2 + 0.03), trim)
+          addBox(detail, 0.14, 0.11, td + 0.14, tw / 2 + 0.03, bandY, 0, trim)
+          addBox(detail, 0.14, 0.11, td + 0.14, -(tw / 2 + 0.03), bandY, 0, trim)
+          bandY += bandStep
+          bandCount++
+        }
+
+        // vertical piers / fins + corner pylons
+        const verticalStyle = kind === 'glass' || kind === 'teal' || kind === 'deco'
+        const archH = yTop - 0.45 - startArch
+        if (archH > 1.2) {
+          const archY = (startArch + yTop - 0.45) / 2
+          if (verticalStyle) {
+            const nX = Math.max(2, Math.round(tw / 3.4))
+            const nZ = Math.max(2, Math.round(td / 3.4))
+            for (let i = 1; i < nX; i++) {
+              const x = -tw / 2 + (i * tw) / nX
+              addBox(detail, 0.16, archH, 0.18, x, archY, td / 2 + 0.05, style.metal)
+              addBox(detail, 0.16, archH, 0.18, x, archY, -(td / 2 + 0.05), style.metal)
+            }
+            for (let i = 1; i < nZ; i++) {
+              const z = -td / 2 + (i * td) / nZ
+              addBox(detail, 0.18, archH, 0.16, tw / 2 + 0.05, archY, z, style.metal)
+              addBox(detail, 0.18, archH, 0.16, -(tw / 2 + 0.05), archY, z, style.metal)
             }
           }
-          geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
-          return geo
+          if (verticalStyle || kind === 'warm') {
+            const pw = verticalStyle ? 0.4 : 0.24
+            for (const sx of [-1, 1]) {
+              for (const sz of [-1, 1]) {
+                addBox(detail, pw, archH, pw, sx * (tw / 2 - 0.02), archY, sz * (td / 2 - 0.02), verticalStyle ? trim : style.metal)
+              }
+            }
+          }
         }
-        // hollow parapet frame (4 walls) so the roof slab stays visible
-        const pt = 0.17
-        const wx = paraColor(new THREE.BoxGeometry(w + 0.34, 0.45, pt), 0.24)
-        wx.translate(0, h + 0.525, d / 2 + pt / 2)
-        propParts.push(wx)
-        const wx2 = paraColor(new THREE.BoxGeometry(w + 0.34, 0.45, pt), 0.24)
-        wx2.translate(0, h + 0.525, -(d / 2 + pt / 2))
-        propParts.push(wx2)
-        const wz = paraColor(new THREE.BoxGeometry(pt, 0.45, d), 0.24)
-        wz.translate(w / 2 + pt / 2, h + 0.525, 0)
-        propParts.push(wz)
-        const wz2 = paraColor(new THREE.BoxGeometry(pt, 0.45, d), 0.24)
-        wz2.translate(-(w / 2 + pt / 2), h + 0.525, 0)
-        propParts.push(wz2)
-        const acW = 0.7 + rand() * 0.5, acH = 0.5 + rand() * 0.2, acD = 0.7 + rand() * 0.5
-        const ac = new THREE.BoxGeometry(acW, acH, acD)
-        ac.translate(-w * 0.24 + rand() * 0.2, h + 0.3 + acH / 2, -d * 0.2 + rand() * 0.2)
-        propParts.push(tintGeo(ac, 0.4, 0.42, 0.46))
-        const fan = new THREE.CylinderGeometry(0.08, 0.08, 0.03, 8)
-        fan.rotateX(Math.PI / 2)
-        fan.translate(-w * 0.24 + rand() * 0.2, h + 0.3 + acH + 0.015, -d * 0.2 + rand() * 0.2)
-        propParts.push(tintGeo(fan, 0.09, 0.09, 0.11))
-        const tr = 0.4 + rand() * 0.3, th = 0.6 + rand() * 0.5
-        const tank = new THREE.CylinderGeometry(tr, tr, th, 10)
-        tank.translate(w * 0.24, h + 0.3 + th / 2, d * 0.16)
-        propParts.push(tintGeo(tank, 0.5, 0.52, 0.55))
-        const vent = new THREE.BoxGeometry(0.45, 0.6, 0.45)
-        vent.translate(w * 0.14, h + 1.05, -d * 0.3)
-        propParts.push(tintGeo(vent, 0.28, 0.29, 0.33))
-        if (isFactory) {
-          const sh = 3.5 + rand() * 2.5
-          const stack = new THREE.CylinderGeometry(0.25 + rand() * 0.2, 0.4 + rand() * 0.25, sh, 8)
-          stack.translate(-w * 0.3, h + 0.3 + sh / 2, -d * 0.28)
-          propParts.push(tintGeo(stack, 0.32, 0.33, 0.37))
-          const rim = new THREE.CylinderGeometry(0.28 + rand() * 0.2, 0.28 + rand() * 0.2, 0.18, 8)
-          rim.translate(-w * 0.3, h + 0.3 + sh + 0.09, -d * 0.28)
-          propParts.push(tintGeo(rim, 0.12, 0.12, 0.14))
+
+        // exterior drainpipes at the back corners
+        if (kind === 'warm' || kind === 'brick' || kind === 'factory') {
+          for (const sx of [-1, 1]) {
+            const px = sx * (tw / 2 + 0.07)
+            const pz = -td / 2 + 0.55
+            addCyl(detail, 0.065, 0.065, Math.max(0.5, yTop - y0 - 0.4), px, y0 + (yTop - y0) / 2, pz, COL.metal, 'y', 7)
+            addBox(detail, 0.34, 0.09, 0.34, px, yTop - 0.42, pz, COL.metal)
+          }
         }
-        if (h > 16 && rand() < 0.35) {
-          const ant = new THREE.CylinderGeometry(0.04, 0.06, 3, 5)
-          ant.translate(w * 0.3, h + 2.25, d * 0.1)
-          propParts.push(tintGeo(ant, 0.2, 0.2, 0.24))
-          const blk = new THREE.SphereGeometry(0.07, 6, 6)
-          blk.translate(w * 0.3, h + 3.7, d * 0.1)
-          propParts.push(tintGeo(blk, 0.55, 0.08, 0.06))
+
+        // --- warm residential: balconies on front (+Z) and one side (+X) ---
+        if (kind === 'warm') {
+          const floorH = 3.2
+          const firstY = (ti === 0 ? GF + 0.85 : y0 + 1.1)
+          const nFl = Math.max(0, Math.min(7, Math.floor((yTop - firstY - 1.0) / floorH)))
+          const bays = tw >= 6.2 ? 2 : 1
+          for (let fl = 0; fl < nFl; fl++) {
+            const by = firstY + fl * floorH
+            for (let b = 0; b < bays; b++) {
+              const bx = bays === 1 ? 0 : -tw / 4 + (b * tw) / 2
+              const bw = Math.min(2.0, tw / bays - 0.75)
+              const depth = 0.95
+              const bz = td / 2 + depth / 2
+              addBox(detail, bw, 0.1, depth, bx, by, bz, COL.concrete) // slab
+              addBox(detail, bw + 0.08, 0.07, 0.07, bx, by + 0.92, bz + depth / 2 - 0.04, COL.metal) // top rail
+              addBox(detail, bw + 0.08, 0.05, 0.05, bx, by + 0.48, bz + depth / 2 - 0.04, COL.metal) // mid rail
+              for (const ox of [-bw / 2, 0, bw / 2]) {
+                addBox(detail, 0.045, 0.92, 0.045, bx + ox, by + 0.48, bz + depth / 2 - 0.04, COL.metal)
+              }
+              for (const sx of [-1, 1]) {
+                addBox(detail, 0.045, 0.06, depth, bx + sx * bw / 2, by + 0.92, bz, COL.metal)
+              }
+              if (rand() < 0.45) {
+                const px = bx + (b === 0 ? 1 : -1) * bw * 0.32
+                addBox(detail, 0.5, 0.24, 0.24, px, by + 0.62, bz + depth / 2 - 0.18, COL.planter)
+                addSphere(detail, 0.2, px, by + 0.84, bz + depth / 2 - 0.18, COL.greenL, 1.25, 0.8, 1.0)
+                addSphere(detail, 0.13, px + 0.18, by + 0.8, bz + depth / 2 - 0.1, COL.green, 1.0, 0.9, 1.0)
+              }
+            }
+          }
+          // side balconies on +X face for some floors
+          if (td >= 4.6) {
+            const sideBays = td >= 7 ? 2 : 1
+            for (let fl = 0; fl < Math.min(nFl, 4); fl++) {
+              if (rand() < 0.18) continue
+              const by = firstY + fl * floorH
+              for (let b = 0; b < sideBays; b++) {
+                const bz = sideBays === 1 ? 0 : -td / 4 + (b * td) / 2
+                const bw = Math.min(1.8, td / sideBays - 0.8)
+                const depth = 0.85
+                const bx = tw / 2 + depth / 2
+                addBox(detail, depth, 0.1, bw, bx, by, bz, COL.concrete)
+                addBox(detail, 0.07, 0.07, bw + 0.08, bx + depth / 2 - 0.04, by + 0.92, bz, COL.metal)
+                addBox(detail, 0.05, 0.05, bw + 0.08, bx + depth / 2 - 0.04, by + 0.48, bz, COL.metal)
+                for (const oz of [-bw / 2, 0, bw / 2]) {
+                  addBox(detail, 0.045, 0.92, 0.045, bx + depth / 2 - 0.04, by + 0.48, bz + oz, COL.metal)
+                }
+              }
+            }
+          }
+        }
+
+        // --- brick walk-up: fire escape + external pipes ---
+        if (kind === 'brick') {
+          const floorH = 3.2
+          const firstY = GF + 1.1
+          const nFl = Math.floor((yTop - firstY - 0.6) / floorH)
+          if (nFl >= 1) {
+            const fx = tw * 0.16
+            const fw = Math.min(2.15, tw * 0.42)
+            const fz = td / 2 + 0.52
+            const iron = [0.07, 0.08, 0.1]
+            for (let k = 0; k <= nFl; k++) {
+              const py = firstY + k * floorH
+              if (py > yTop - 0.6) break
+              addBox(detail, fw, 0.06, 0.92, fx, py, fz, iron)
+              addBox(detail, fw + 0.05, 0.055, 0.055, fx, py + 0.86, fz + 0.43, iron)
+              addBox(detail, fw + 0.05, 0.04, 0.04, fx, py + 0.45, fz + 0.43, iron)
+              for (const ox of [-fw / 2, 0, fw / 2]) {
+                addBox(detail, 0.045, 0.86, 0.045, fx + ox, py + 0.43, fz + 0.43, iron)
+              }
+              for (const sx of [-1, 1]) {
+                addBox(detail, 0.04, 0.05, 0.9, fx + sx * fw / 2, py + 0.86, fz, iron)
+              }
+              if (k < nFl) {
+                // zig-zag stair + landing ladder between this platform and the next
+                addBeam(detail, [fx - fw * 0.42, py + 0.08, fz + 0.22], [fx + fw * 0.38, py + floorH, fz + 0.22], 0.055, iron)
+                addBeam(detail, [fx + fw * 0.42, py + 0.08, fz + 0.05], [fx - fw * 0.38, py + floorH, fz + 0.05], 0.04, iron)
+              }
+            }
+            // drop ladder at the bottom
+            addBeam(detail, [fx - fw * 0.38, firstY, fz + 0.4], [fx - fw * 0.38, Math.max(0.6, firstY - 2.8), fz + 0.4], 0.045, iron)
+            addBeam(detail, [fx - fw * 0.3, firstY, fz + 0.4], [fx - fw * 0.3, Math.max(0.6, firstY - 2.8), fz + 0.4], 0.04, iron)
+            for (let r = 0; r < 5; r++) {
+              const ry = Math.max(0.6, firstY - 0.4 - r * 0.55)
+              addBox(detail, fw * 0.13, 0.035, 0.035, fx - fw * 0.34, ry, fz + 0.4, iron)
+            }
+          }
+        }
+
+        // --- small AC units on warm/brick facades ---
+        if (kind === 'warm' || kind === 'brick') {
+          const floorH = 3.2
+          const firstY = (ti === 0 ? GF + 1.9 : y0 + 2.0)
+          const nFl = Math.min(6, Math.floor((yTop - firstY - 0.8) / floorH))
+          const bays = Math.max(1, Math.round(tw / 3.2))
+          for (let fl = 0; fl < nFl; fl++) {
+            for (let b = 0; b < bays; b++) {
+              if (rand() > 0.26) continue
+              const ax = -tw / 2 + ((b + 0.5) * tw) / bays
+              addBox(detail, 0.56, 0.34, 0.32, ax, firstY + fl * floorH, td / 2 + 0.18, COL.steel)
+              addBox(detail, 0.4, 0.05, 0.02, ax, firstY + fl * floorH, td / 2 + 0.355, COL.dark)
+              addBox(detail, 0.5, 0.04, 0.36, ax, firstY + fl * floorH - 0.2, td / 2 + 0.16, COL.metal)
+            }
+          }
+        }
+
+        // --- deco crown + glowing vertical accent strips on upper tiers ---
+        if (kind === 'deco' && isTop) {
+          const cw = tw * 0.62, cd = td * 0.62
+          addBox(detail, cw, 0.55, cd, 0, yTop + 0.27, 0, trim)
+          addBox(detail, cw * 0.72, 0.48, cd * 0.72, 0, yTop + 0.78, 0, style.metal)
+          addBox(detail, cw * 0.44, 0.42, cd * 0.44, 0, yTop + 1.22, 0, trim)
+        }
+        if ((kind === 'deco' || kind === 'glass' || kind === 'teal') && th > 6) {
+          const gx = tw / 2 - 0.3
+          const gh = Math.min(th * 0.55, 8)
+          addBox(glowP, 0.07, gh, 0.07, gx, yTop - 0.55 - gh / 2, td / 2 + 0.08, accent2)
+          addBox(glowP, 0.07, gh, 0.07, -gx, yTop - 0.55 - gh / 2, td / 2 + 0.08, accent2)
         }
       }
-      g.add(new THREE.Mesh(BufferGeometryUtils.mergeGeometries(propParts, false), propMat))
 
-      // entrance: door + frame + lit glass + glow strip (merged, unlit)
-      const doorParts = []
+      // ---------- ground-floor storefront (or loading dock) ----------
+      let awningGeo = null
+      let awningMat = null
       {
-        const dh = 2.3, dw = 1.0
-        const door = new THREE.BoxGeometry(dw, dh, 0.07)
-        door.translate(0, dh / 2, 0)
-        doorParts.push(tintGeo(door, 0.045, 0.05, 0.06))
-        const frame = new THREE.BoxGeometry(dw + 0.18, dh + 0.14, 0.05)
-        frame.translate(0, dh / 2, -0.02)
-        doorParts.push(tintGeo(frame, 0.26, 0.27, 0.31))
-        const glass = new THREE.BoxGeometry(dw * 0.55, dh * 0.42, 0.035)
-        glass.translate(0, dh * 0.42, 0.052)
-        doorParts.push(tintGeo(glass, 1.0, 0.82, 0.5))
-        const strip = new THREE.BoxGeometry(dw + 0.45, 0.13, 0.07)
-        strip.translate(0, dh + 0.12, 0)
-        doorParts.push(tintGeo(strip, 1.0, 0.72, 0.28))
-      }
-      const door = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(doorParts, false), basicPropMat)
-      const faceIdx = Math.floor(rand() * 4)
-      const side = faceIdx < 2
-      const faceRot = [Math.PI / 2, -Math.PI / 2, 0, Math.PI][faceIdx]
-      const facePos = side
-        ? [(faceIdx === 0 ? 1 : -1) * (w / 2 + 0.04), 0]
-        : [0, (faceIdx === 2 ? 1 : -1) * (d / 2 + 0.04)]
-      door.rotation.y = faceRot
-      door.position.set(facePos[0], 1.15, facePos[1])
-      g.add(door)
+        const faceIdx = Math.floor(rand() * 4)
+        const rotY = [Math.PI / 2, -Math.PI / 2, 0, Math.PI][faceIdx]
+        const fx = faceIdx === 0 ? w / 2 : faceIdx === 1 ? -w / 2 : 0
+        const fz = faceIdx === 2 ? d / 2 : faceIdx === 3 ? -d / 2 : 0
+        const frontM = new THREE.Matrix4().makeRotationY(rotY)
+        frontM.setPosition(fx, 0, fz)
+        const fw = faceIdx < 2 ? d : w
+        const coverW = Math.max(2.4, fw - 1.0)
+        const sfD = []
+        const sfG = []
+        const signMat = signMats[Math.floor(rand() * signMats.length)]
+        const neonCol = rand() < 0.55 ? accent : accent2
+        const frontV = Math.max(1.7, Math.min(GF - 0.45, 3.1))
 
-      // neon signboard above the shopfront + vertical tower sign
-      const signTex = toTex(makeSignCanvas())
-      texAssets.push(signTex)
-      const signMat = new THREE.MeshStandardMaterial({
-        map: signTex, emissiveMap: signTex, emissive: 0xffffff, emissiveIntensity: 1.2, roughness: 0.5
-      })
-      const sign = new THREE.Mesh(new THREE.BoxGeometry(side ? d * 0.7 : w * 0.7, 1.0, 0.14), signMat)
-      sign.position.set(facePos[0], 3.15, facePos[1])
-      sign.rotation.y = faceRot
-      g.add(sign)
-      const cSide = rand() < 0.5 ? 1 : -1
-      const tower = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.4, 0.72), signMat)
-      if (side) {
-        tower.position.set(facePos[0] + Math.sign(facePos[0]) * 0.09, 1.4, cSide * (d / 2 - 0.05))
-      } else {
-        tower.position.set(cSide * (w / 2 - 0.05), 1.4, facePos[1] + Math.sign(facePos[1]) * 0.09)
-        tower.rotation.y = Math.PI / 2
-      }
-      g.add(tower)
+        if (kind === 'factory') {
+          // loading dock: roll-up shutter, canopy, bollards, office window/door
+          const shutterW = Math.max(2.2, Math.min(3.9, coverW * 0.6))
+          const shutterH = Math.min(frontV, 2.4)
+          const shutterX = -coverW * 0.12
+          addBox(sfD, coverW + 0.1, frontV, 0.08, 0, 0.08 + frontV / 2, 0.04, COL.nearBlack)
+          addBox(sfD, shutterW + 0.28, shutterH + 0.18, 0.16, shutterX, 0.14 + shutterH / 2, 0.1, COL.metal)
+          addBox(sfD, shutterW, shutterH, 0.08, shutterX, 0.14 + shutterH / 2, 0.15, [0.21, 0.25, 0.29])
+          const slats = Math.max(5, Math.floor(shutterH / 0.24))
+          for (let s = 0; s < slats; s++) {
+            const sy = 0.24 + s * (shutterH / slats)
+            addBox(sfD, shutterW - 0.05, 0.035, 0.03, shutterX, sy, 0.2, s % 2 ? [0.12, 0.14, 0.17] : [0.32, 0.36, 0.4])
+          }
+          addBox(sfD, shutterW + 0.9, 0.14, 1.35, shutterX, frontV - 0.1, 0.68, COL.metal)
+          addBox(sfD, shutterW + 0.96, 0.08, 0.1, shutterX, frontV - 0.18, 1.34, COL.steel)
+          addBox(sfG, shutterW * 0.72, 0.045, 0.05, shutterX, frontV - 0.22, 0.5, [1.8, 0.8, 0.3])
+          for (const ox of [-0.42, 0.42]) {
+            addBeam(sfD, [shutterX + (shutterW + 0.6) * ox, frontV - 0.05, 0.1], [shutterX + (shutterW + 0.6) * ox, frontV - 0.2, 1.16], 0.06, COL.metal)
+          }
+          for (const ox of [-shutterW / 2 - 0.25, shutterW / 2 + 0.25]) {
+            addCyl(sfD, 0.07, 0.09, 0.86, shutterX + ox, 0.43, 0.72, [0.7, 0.46, 0.08], 'y', 8)
+            addBox(glowP, 0.12, 0.08, 0.12, shutterX + ox, 0.9, 0.72, accent)
+          }
+          // dock edge hazard strip
+          for (let s = 0; s < 6; s++) {
+            addBox(sfD, shutterW / 6 - 0.05, 0.09, 0.12, shutterX - shutterW / 2 + (s + 0.5) * (shutterW / 6), 0.14, 0.3, s % 2 ? [0.72, 0.58, 0.08] : [0.08, 0.08, 0.09])
+          }
+          // small office window + door on the right
+          const officeX = coverW / 2 - 0.75
+          addBox(sfD, 0.95, 1.55, 0.07, officeX, 1.25, 0.05, COL.dark)
+          const win = new THREE.PlaneGeometry(0.72, 1.1)
+          win.translate(officeX, 1.38, 0.1)
+          win.applyMatrix4(frontM)
+          shopGeos.push(win)
+          addBox(sfD, 0.9, 2.05, 0.1, officeX, 1.06, 0.14, COL.metal)
+          addBox(sfD, 0.66, 1.85, 0.05, officeX, 1.04, 0.2, COL.dark)
+          addBox(sfD, 0.5, 1.1, 0.03, officeX, 1.35, 0.23, COL.glassDark)
+          addBox(sfD, 0.04, 0.34, 0.05, officeX - 0.2, 1.05, 0.25, COL.chrome)
+          addBox(sfG, 0.2, 0.07, 0.08, officeX, 2.18, 0.2, warmGlow)
+          // factory sign on the canopy fascia
+          const fSignW = Math.min(coverW * 0.72, 6.4)
+          addBox(sfD, fSignW + 0.2, 0.72, 0.12, shutterX, GF - 0.05, 0.35, COL.dark)
+          const fSignGeo = new THREE.BoxGeometry(fSignW, 0.56, 0.12)
+          fSignGeo.translate(shutterX, GF - 0.05, 0.43)
+          fSignGeo.applyMatrix4(frontM)
+          signGeos.push(fSignGeo)
+        } else {
+          const doorW = Math.min(0.95, Math.max(0.72, coverW * 0.22))
+          const shopW = Math.max(1.1, coverW - doorW - 0.42)
+          const displayX = -coverW / 2 + shopW / 2 + 0.05
+          const doorX = coverW / 2 - doorW / 2 - 0.04
+          const winH = Math.min(2.15, GF - 0.85)
+          const winY = 0.5 + winH / 2
+          const closed = rand() < 0.13
+          addBox(sfD, coverW + 0.12, GF - 0.45, 0.09, 0, 0.1 + (GF - 0.45) / 2, 0.045, COL.nearBlack)
+          // header/fascia + pilasters + kick plate
+          addBox(sfD, coverW + 0.26, 0.24, 0.2, 0, GF - 0.2, 0.12, style.trim)
+          addBox(sfD, 0.2, GF - 0.36, 0.17, -(coverW / 2 + 0.04), 0.1 + (GF - 0.36) / 2, 0.1, style.trim)
+          addBox(sfD, 0.2, GF - 0.36, 0.17, coverW / 2 + 0.04, 0.1 + (GF - 0.36) / 2, 0.1, style.trim)
+          addBox(sfD, coverW + 0.16, 0.15, 0.15, 0, 0.1, 0.12, style.trim)
+          // shop window display plane
+          if (!closed) {
+            const sGeo = new THREE.PlaneGeometry(shopW - 0.16, winH)
+            sGeo.translate(displayX, winY, 0.1)
+            sGeo.applyMatrix4(frontM)
+            shopGeos.push(sGeo)
+          } else {
+            addBox(sfD, shopW - 0.1, winH, 0.06, displayX, winY, 0.1, COL.metal)
+            for (let s = 0; s < Math.floor(winH / 0.23); s++) {
+              addBox(sfD, shopW - 0.14, 0.035, 0.03, displayX, winY - winH / 2 + 0.14 + s * 0.23, 0.14, s % 2 ? [0.14, 0.16, 0.19] : [0.34, 0.38, 0.43])
+            }
+          }
+          // window frame + mullions
+          addBox(sfD, shopW, 0.12, 0.13, displayX, winY + winH / 2 + 0.04, 0.13, style.metal)
+          addBox(sfD, shopW, 0.12, 0.13, displayX, winY - winH / 2 - 0.04, 0.13, style.metal)
+          addBox(sfD, 0.09, winH, 0.12, displayX - shopW / 2 + 0.04, winY, 0.13, style.metal)
+          addBox(sfD, 0.09, winH, 0.12, displayX + shopW / 2 - 0.04, winY, 0.13, style.metal)
+          if (shopW > 2.4) {
+            for (let m = 1; m <= 2; m++) {
+              addBox(sfD, 0.055, winH, 0.1, displayX - shopW / 2 + (shopW * m) / 3, winY, 0.155, style.metal)
+            }
+          }
+          // neon strips framing the display + warm door lamp
+          addBox(sfG, shopW - 0.08, 0.045, 0.045, displayX, winY + winH / 2 + 0.13, 0.17, neonCol)
+          addBox(sfG, 0.045, winH - 0.1, 0.045, displayX - shopW / 2 + 0.01, winY, 0.17, neonCol)
+          addBox(sfG, 0.045, winH - 0.1, 0.045, displayX + shopW / 2 - 0.01, winY, 0.17, neonCol)
+          // door: recess, frame, glass panel, handle, transom light
+          const doorH = Math.min(2.25, GF - 0.55)
+          addBox(sfD, doorW + 0.12, doorH + 0.1, 0.1, doorX, 0.12 + doorH / 2, 0.08, style.metal)
+          addBox(sfD, doorW - 0.12, doorH - 0.1, 0.06, doorX, 0.12 + (doorH - 0.1) / 2 + 0.02, 0.14, COL.dark)
+          const dGlass = new THREE.PlaneGeometry((doorW - 0.22) * 0.8, doorH * 0.58)
+          const uvD = dGlass.attributes.uv
+          for (let i = 0; i < uvD.count; i++) uvD.setXY(i, 0.15 + uvD.getX(i) * 0.7, 0.2 + uvD.getY(i) * 0.65)
+          dGlass.translate(doorX, 0.35 + doorH * 0.52, 0.175)
+          dGlass.applyMatrix4(frontM)
+          shopGeos.push(dGlass)
+          addBox(sfD, 0.045, 0.42, 0.05, doorX - doorW * 0.31, 1.0, 0.2, COL.chrome)
+          addBox(sfD, 0.1, 0.1, 0.06, doorX + doorW * 0.3, 1.1, 0.2, COL.chrome)
+          addBox(sfG, 0.24, 0.08, 0.07, doorX, doorH + 0.36, 0.16, warmGlow)
+          // awning (striped canvas) with support struts
+          const hasAwning = kind === 'warm' || kind === 'brick' || kind === 'deco' || rand() < 0.35
+          if (hasAwning) {
+            const awW = Math.min(shopW + doorW * 0.55, 7.4)
+            const awDepth = 1.05
+            const awGeo = new THREE.BoxGeometry(awW, 0.055, awDepth)
+            awGeo.rotateX(0.3)
+            awGeo.translate(0, GF - 0.53, 0.5 + awDepth / 2)
+            awGeo.applyMatrix4(frontM)
+            awningGeo = awGeo
+            awningMat = awningMats[Math.floor(rand() * awningMats.length)]
+            for (const sx of [-1, 1]) {
+              addBeam(sfD, [sx * awW * 0.43, GF - 0.3, 0.08], [sx * awW * 0.43, GF - 0.8, 0.5 + awDepth - 0.12], 0.045, COL.metal)
+            }
+            addBox(sfG, awW * 0.82, 0.04, 0.04, 0, GF - 0.86, 0.5 + awDepth - 0.12, accent2)
+          }
+          // shop sign on the fascia + optional projecting blade sign
+          const signW = Math.min(coverW * 0.84, 7.2)
+          addBox(sfD, signW + 0.2, 0.7, 0.13, 0, GF + 0.12, 0.2, COL.dark)
+          const sGeo = new THREE.BoxGeometry(signW, 0.56, 0.13)
+          sGeo.translate(0, GF + 0.12, 0.28)
+          sGeo.applyMatrix4(frontM)
+          signGeos.push(sGeo)
+          if (rand() < 0.5) {
+            const side = rand() < 0.5 ? 1 : -1
+            const bx = side * (coverW / 2 + 0.48)
+            const by = GF + 1.7 + rand() * 0.9
+            addBox(sfD, 0.58, 0.07, 0.09, side * (coverW / 2 + 0.18), by + 0.75, 0.35, COL.metal)
+            addBox(sfD, 0.58, 0.07, 0.09, side * (coverW / 2 + 0.18), by - 0.75, 0.35, COL.metal)
+            const bGeo = new THREE.BoxGeometry(0.14, 1.9, 0.58)
+            bGeo.translate(bx, by, 0.48)
+            bGeo.applyMatrix4(frontM)
+            signGeos.push(bGeo)
+            addBox(sfG, 0.05, 1.7, 0.05, side * (coverW / 2 + 0.42), by, 0.8, neonCol)
+          }
+        }
 
+        // transform storefront details into building-local space and merge with the main shells
+        for (const geo of sfD) {
+          geo.applyMatrix4(frontM)
+          detail.push(geo)
+        }
+        for (const geo of sfG) {
+          geo.applyMatrix4(frontM)
+          glowP.push(geo)
+        }
+        // storefront sign geometry is merged with the shared per-building sign material
+        if (signGeos.length) {
+          const mergedSign = BufferGeometryUtils.mergeGeometries(signGeos, false)
+          const signMesh = new THREE.Mesh(mergedSign, signMat)
+          g.add(signMesh)
+        }
+        if (shopGeos.length) {
+          const shopMat = shopMats[Math.floor(rand() * shopMats.length)]
+          const shopMesh = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(shopGeos, false), shopMat)
+          g.add(shopMesh)
+        }
+      }
+      if (awningGeo && awningMat) {
+        const am = new THREE.Mesh(awningGeo, awningMat)
+        am.castShadow = true
+        g.add(am)
+      }
+
+      // ---------- rooftop programme ----------
+      {
+        const tw = topTier.w, td = topTier.d, yTop = topTier.top
+        const topDetail = []
+        const trim = style.trim
+        // parapet
+        addBox(detail, tw + 0.14, 0.58, 0.16, 0, yTop + 0.3, td / 2 + 0.04, trim)
+        addBox(detail, tw + 0.14, 0.58, 0.16, 0, yTop + 0.3, -(td / 2 + 0.04), trim)
+        addBox(detail, 0.16, 0.58, td, tw / 2 + 0.04, yTop + 0.3, 0, trim)
+        addBox(detail, 0.16, 0.58, td, -(tw / 2 + 0.04), yTop + 0.3, 0, trim)
+        for (const sx of [-1, 1]) {
+          for (const sz of [-1, 1]) {
+            addBox(detail, 0.3, 0.82, 0.3, sx * (tw / 2), yTop + 0.42, sz * (td / 2), style.metal)
+            addBox(detail, 0.44, 0.1, 0.44, sx * (tw / 2), yTop + 0.86, sz * (td / 2), trim)
+          }
+        }
+        // glowing crown trim around the parapet
+        addBox(glowP, tw * 0.86, 0.06, 0.06, 0, yTop + 0.6, td / 2 + 0.14, accent)
+        addBox(glowP, tw * 0.86, 0.06, 0.06, 0, yTop + 0.6, -(td / 2 + 0.14), accent)
+        addBox(glowP, 0.06, 0.06, td * 0.86, tw / 2 + 0.14, yTop + 0.6, 0, accent)
+        addBox(glowP, 0.06, 0.06, td * 0.86, -(tw / 2 + 0.14), yTop + 0.6, 0, accent)
+
+        const roofCx = tw / 2 - 1.15
+        const roofCz = td / 2 - 1.0
+
+        // stair bulkhead + door + vent louvers
+        const bhX = -tw * 0.17
+        const bhZ = td * 0.08
+        addBox(detail, 1.85, 2.0, 1.55, bhX, yTop + 1.0, bhZ, COL.concrete)
+        addBox(detail, 2.05, 0.14, 1.75, bhX, yTop + 2.07, bhZ, trim)
+        addBox(detail, 0.72, 1.28, 0.07, bhX, yTop + 0.64, bhZ + 0.8, COL.dark)
+        addBox(detail, 0.16, 0.05, 0.06, bhX + 0.22, yTop + 0.68, bhZ + 0.85, COL.chrome)
+        addBox(glowP, 0.24, 0.07, 0.08, bhX, yTop + 1.48, bhZ + 0.82, warmGlow)
+        for (let l = 0; l < 5; l++) {
+          addBox(detail, 0.06, 0.05, 0.86, bhX + 0.955, yTop + 0.55 + l * 0.28, bhZ, COL.dark)
+        }
+
+        // HVAC package units
+        const hvacCount = h > 22 ? 3 : 2
+        const hvacSpots = [
+          [roofCx * 0.7, -roofCz * 0.45], [roofCx * 0.55, roofCz * 0.05], [roofCx * 0.2, -roofCz * 0.25]
+        ]
+        for (let i = 0; i < hvacCount; i++) {
+          const [hx, hz] = hvacSpots[i]
+          if (Math.abs(hx - bhX) < 1.5 && Math.abs(hz - bhZ) < 1.3) continue
+          addBox(detail, 1.35, 0.7, 0.95, hx, yTop + 0.55, hz, COL.steel)
+          addBox(detail, 1.5, 0.1, 1.08, hx, yTop + 0.22, hz, COL.metal)
+          addBox(detail, 1.1, 0.08, 0.72, hx, yTop + 0.94, hz, COL.metal)
+          addCyl(detail, 0.3, 0.3, 0.05, hx - 0.24, yTop + 1.0, hz, COL.dark, 'y', 12)
+          addCyl(detail, 0.3, 0.3, 0.05, hx + 0.24, yTop + 1.0, hz, COL.dark, 'y', 12)
+          addBox(detail, 0.05, 0.45, 0.6, hx + 0.69, yTop + 0.58, hz, COL.dark)
+        }
+        // pipes + ducts along the roof
+        addCyl(detail, 0.08, 0.08, Math.min(tw * 0.55, 4.5), roofCx * 0.5, yTop + 0.32, roofCz * 0.85, COL.metal, 'x', 8)
+        addCyl(detail, 0.06, 0.06, Math.min(td * 0.45, 3.6), -(roofCx * 0.65), yTop + 0.3, 0, COL.rust, 'z', 8)
+        addBox(detail, 0.4, 0.3, 0.4, -tw * 0.28, yTop + 0.35, -td * 0.22, COL.metal)
+
+        // satellite dishes
+        if (h > 10 && tw > 4) {
+          const dx = tw * 0.27, dz = -td * 0.28
+          addCyl(detail, 0.045, 0.055, 1.15, dx, yTop + 0.82, dz, COL.metal, 'y', 7)
+          const dish = new THREE.CylinderGeometry(0.46, 0.14, 0.16, 14)
+          dish.rotateX(1.05)
+          dish.rotateY(0.5)
+          dish.translate(dx + 0.1, yTop + 1.52, dz - 0.05)
+          detail.push(tintGeo(dish, 0.42, 0.46, 0.5))
+          addCyl(detail, 0.024, 0.024, 0.44, dx + 0.2, yTop + 1.66, dz - 0.16, COL.steel, 'y', 6)
+        }
+
+        // water tower for residential / brick buildings
+        if ((kind === 'warm' || kind === 'brick') && tw >= 4.0) {
+          const wx = tw * 0.22, wz = td * 0.1
+          const legH = 1.25
+          for (const [ox, oz] of [[-0.62, -0.62], [0.62, -0.62], [-0.62, 0.62], [0.62, 0.62]]) {
+            addBeam(detail, [wx + ox, yTop, wz + oz], [wx + ox * 0.78, yTop + legH, wz + oz * 0.78], 0.11, COL.woodDark)
+          }
+          for (const [ox, oz] of [[-0.62, -0.62], [0.62, -0.62]]) {
+            addBeam(detail, [wx + ox, yTop + 0.2, wz + oz], [wx - ox * 0.78, yTop + legH - 0.15, wz + oz * 0.78], 0.055, COL.wood)
+          }
+          addBox(detail, 1.75, 0.12, 1.75, wx, yTop + legH + 0.05, wz, COL.woodDark)
+          addCyl(detail, 0.8, 0.9, 1.55, wx, yTop + legH + 0.93, wz, COL.wood, 'y', 14)
+          for (const by of [0.35, 1.05, 1.55]) {
+            addCyl(detail, 0.86, 0.86, 0.07, wx, yTop + legH + by, wz, COL.metal, 'y', 14)
+          }
+          addCone(detail, 1.06, 0.52, wx, yTop + legH + 1.97, wz, COL.woodDark, 14)
+          addCyl(detail, 0.035, 0.035, 0.36, wx, yTop + legH + 2.35, wz, COL.metal, 'y', 6)
+          addCyl(detail, 0.05, 0.05, 1.45, wx + 0.02, yTop + legH + 0.93, wz + 0.9, COL.metal, 'y', 6)
+        }
+
+        // rooftop advertising billboard (faces +Z or -Z, above the parapet)
+        if (kind !== 'factory' && h >= 12 && rand() < 0.58 && tw >= 4.2) {
+          const bw = Math.min(tw * 0.86, 5.6)
+          const bh = bw * (192 / 512)
+          const side = rand() < 0.5 ? 1 : -1
+          const baseY = yTop + 0.2
+          const bbY = yTop + 1.55 + bh / 2
+          const bz = side * (td / 2 - 0.1)
+          for (const ox of [-bw * 0.36, bw * 0.36]) {
+            addBox(detail, 0.12, 1.55 + bh, 0.12, ox, baseY + (1.55 + bh) / 2, bz - side * 0.05, COL.metal)
+          }
+          for (let row = 0; row < 3; row++) {
+            addBox(detail, bw * 0.95, 0.09, 0.09, 0, bbY - bh / 2 + row * bh / 2, bz - side * 0.05, COL.metal)
+          }
+          for (const ox of [-bw * 0.36, bw * 0.36]) {
+            addBeam(detail, [ox, baseY + 0.05, bz - side * 0.75], [ox, baseY + 1.3, bz - side * 0.05], 0.07, COL.metal)
+          }
+          addBox(detail, bw + 0.22, bh + 0.2, 0.13, 0, bbY, bz, COL.dark)
+          const bGeo = new THREE.PlaneGeometry(bw, bh)
+          if (side < 0) bGeo.rotateY(Math.PI)
+          bGeo.translate(0, bbY, bz + side * 0.085)
+          const bMat = billboardMats[Math.floor(rand() * billboardMats.length)]
+          const bm = new THREE.Mesh(bGeo, bMat)
+          g.add(bm)
+          addBox(glowP, bw * 0.82, 0.055, 0.05, 0, bbY - bh / 2 - 0.14, bz + side * 0.12, accent2)
+        }
+
+        // helipad on taller towers with enough roof area
+        if ((kind === 'glass' || kind === 'teal' || kind === 'deco') && h >= 22 && tw >= 5.4 && td >= 5.4 && rand() < 0.7) {
+          const hx = tw * 0.05
+          const hz = -td * 0.02
+          const hr = Math.min(tw, td) * 0.29
+          addCyl(detail, hr, hr, 0.12, hx, yTop + 0.23, hz, COL.dark, 'y', 28)
+          addRing(detail, hr * 0.8, hr * 0.92, hx, yTop + 0.3, hz, COL.lightConc)
+          addBox(detail, hr * 0.22, 0.04, hr * 0.95, hx - hr * 0.27, yTop + 0.3, hz, COL.lightConc)
+          addBox(detail, hr * 0.58, 0.04, hr * 0.22, hx, yTop + 0.3, hz, COL.lightConc)
+          addBox(detail, hr * 0.22, 0.04, hr * 0.95, hx + hr * 0.27, yTop + 0.3, hz, COL.lightConc)
+          for (let k = 0; k < 8; k++) {
+            const a = (k / 8) * Math.PI * 2
+            addBox(glowP, 0.13, 0.07, 0.13, hx + Math.cos(a) * (hr + 0.16), yTop + 0.3, hz + Math.sin(a) * (hr + 0.16), k % 2 ? [1.8, 0.75, 0.25] : [0.3, 0.9, 1.4])
+          }
+        }
+
+        // roof garden planters for warm residential buildings
+        if (kind === 'warm' && tw >= 3.8) {
+          for (const [px, pz] of [[-tw * 0.24, -td / 2 + 0.55], [tw * 0.1, -td / 2 + 0.55]]) {
+            addBox(detail, 1.0, 0.36, 0.46, px, yTop + 0.2, pz, COL.planter)
+            addSphere(detail, 0.3, px - 0.16, yTop + 0.48, pz, COL.greenL, 1.2, 0.85, 1.0)
+            addSphere(detail, 0.25, px + 0.2, yTop + 0.47, pz, COL.green, 1.05, 0.9, 1.0)
+          }
+        }
+
+        // antenna mast + beacon for tall buildings
+        if (h >= 14 && kind !== 'brick' && kind !== 'factory') {
+          const ax = bhX + (rand() < 0.5 ? 0.5 : -0.5)
+          const az = bhZ
+          const mh = 2.4 + rand() * 1.8
+          addCyl(detail, 0.045, 0.07, mh, ax, yTop + 2.14 + mh / 2, az, COL.metal, 'y', 7)
+          addBox(detail, 0.75, 0.04, 0.04, ax, yTop + 2.14 + mh * 0.62, az, COL.metal)
+          addBox(detail, 0.04, 0.04, 0.6, ax, yTop + 2.14 + mh * 0.8, az, COL.metal)
+          addSphere(glowP, 0.1, ax, yTop + 2.14 + mh + 0.06, az, [2.0, 0.25, 0.2])
+        }
+      }
+
+      // ---------- merge building detail shells ----------
+      if (detail.length) {
+        const dm = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(detail, false), detailMat)
+        dm.castShadow = true
+        dm.receiveShadow = true
+        g.add(dm)
+      }
+      if (glowP.length) {
+        g.add(new THREE.Mesh(BufferGeometryUtils.mergeGeometries(glowP, false), glowDetailMat))
+      }
       return g
     }
 
@@ -1922,17 +3144,17 @@ export function useCityScene(containerRef) {
         if ((Math.abs(bx) === 10 && Math.abs(bz) === 30) || (Math.abs(bx) === 30 && Math.abs(bz) === 10)) {
           if (Math.random() < 0.6) h = 24 + Math.random() * 12
         }
-
         const styleIdx = ring <= 1.5 ? Math.floor(Math.random() * 3)
           : ring <= 2.5 ? 1 + Math.floor(Math.random() * 2)
             : 2 + Math.floor(Math.random() * 3)
-        const glow = 0.7 + Math.random() * 0.55 + (ring <= 1 ? 0.2 : 0)
+        const glow = 0.74 + Math.random() * 0.52 + (ring <= 1 ? 0.2 : 0)
         const b = makeBuilding(w, h, d, styleIdx, isFactory, Math.random, glow)
         b.position.set(bx + ox + (Math.random() - 0.5) * 2, 0, bz + oz + (Math.random() - 0.5) * 2)
         scene.add(b)
       }
     }
   }
+
 
   // ---------- landmarks ----------
 
@@ -2805,7 +4027,7 @@ export function useCityScene(containerRef) {
         const pivot = new THREE.Group()
         pivot.position.set(sx * 0.65, -3.48, 1.6)
         const mat = new THREE.MeshBasicMaterial({
-          color: new THREE.Color().setRGB(0.36, 1.0, 1.28), transparent: true, opacity: 0.032,
+          color: new THREE.Color().setRGB(0.34, 0.95, 1.22), transparent: true, opacity: 0.022,
           blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
         })
         const beam = new THREE.Mesh(beamGeo, mat)
@@ -2890,7 +4112,7 @@ export function useCityScene(containerRef) {
     for (const b of airship.beams) {
       b.pivot.rotation.z = Math.sin(elapsed * 0.32 + b.phase) * 0.44
       b.pivot.rotation.x = Math.cos(elapsed * 0.26 + b.phase) * 0.22
-      b.mat.opacity = 0.026 + 0.014 * (0.5 + 0.5 * Math.sin(elapsed * 1.4 + b.phase))
+      b.mat.opacity = 0.018 + 0.01 * (0.5 + 0.5 * Math.sin(elapsed * 1.4 + b.phase))
     }
   }
 
