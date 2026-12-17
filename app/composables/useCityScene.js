@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { Reflector } from 'three/addons/objects/Reflector.js'
 import { useCameraMove } from './useCameraMove'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
@@ -1868,6 +1869,7 @@ export function useCityScene(containerRef) {
   let beaconGroup = null
   let blinkMat = null
   let fountain = null
+  let fountainReflector = null
   let lampPoles = null
   let lampHeads = null
   let treeTrunks = null
@@ -2377,7 +2379,7 @@ export function useCityScene(containerRef) {
           jet.mesh.scale.y = s
           jet.mesh.position.y = jet.baseY + (jet.height * s) / 2
         }
-        const p = 1 + Math.sin(elapsed * 1.2) * 0.04
+        const p = 1 + Math.sin(elapsed * 1.2) * 0.02
         fountain.disc.scale.set(p, 1, p)
         fountain.disc2.scale.set(p, 1, p)
         fountain.disc.rotation.y = elapsed * 0.1
@@ -3576,11 +3578,12 @@ export function useCityScene(containerRef) {
     const stoneMat = new THREE.MeshStandardMaterial({
       map: stoneTex, bumpMap: stoneTex, bumpScale: 0.12,
       emissiveMap: stoneTex, emissive: 0xffffff, emissiveIntensity: 0.28,
-      color: 0xffffff, roughness: 0.75, metalness: 0.1, vertexColors: true
+      color: 0xffffff, roughness: 0.75, metalness: 0.1, vertexColors: true,
+      side: THREE.DoubleSide // open inner rim wall is visible from inside the pool
     })
     const waterMat = new THREE.MeshStandardMaterial({
-      map: rippleTex, emissiveMap: rippleTex, emissive: 0x66d8ff, emissiveIntensity: 1.1,
-      color: 0xffffff, roughness: 0.25, metalness: 0.3, transparent: true, opacity: 0.85
+      map: rippleTex, emissiveMap: rippleTex, emissive: 0x66d8ff, emissiveIntensity: 0.7,
+      color: 0xffffff, roughness: 0.25, metalness: 0.3, transparent: true, opacity: 0.42, depthWrite: false
     })
     const stoneParts = []
     const S = (geo, v = 1) => stoneParts.push(tintGeo(geo, v, v, v))
@@ -3588,9 +3591,11 @@ export function useCityScene(containerRef) {
     // stepped stone terrace
     S(new THREE.CylinderGeometry(8.4, 8.8, 0.4, 28).translate(0, 0.2, 0), 1)
     S(new THREE.CylinderGeometry(7.9, 8.3, 0.4, 28).translate(0, 0.6, 0), 0.94)
-    // pool wall + overhanging rim band
+    // pool wall + hollow overhanging rim band (open outer/inner walls + flat lip ring)
     S(new THREE.CylinderGeometry(7.0, 7.4, 0.95, 28).translate(0, 1.275, 0), 0.95)
-    S(new THREE.CylinderGeometry(7.35, 7.15, 0.55, 28).translate(0, 2.025, 0), 1.06)
+    S(new THREE.CylinderGeometry(7.35, 7.15, 0.55, 28, 1, true).translate(0, 2.025, 0), 1.06)
+    S(new THREE.CylinderGeometry(7.0, 7.0, 0.55, 28, 1, true).translate(0, 2.025, 0), 0.94)
+    S(new THREE.RingGeometry(7.0, 7.35, 28).rotateX(-Math.PI / 2).translate(0, 2.3, 0), 1.06)
     // corbel brackets under the rim (alternating heights, tilted outward)
     for (let i = 0; i < 16; i++) {
       const a = (i / 16) * Math.PI * 2
@@ -3603,9 +3608,24 @@ export function useCityScene(containerRef) {
       S(cor, 1.1)
     }
 
+    // planar mirror just under the pool surface: reflects the spire, neon facades, monorail & sky
+    const poolMirror = new Reflector(new THREE.CircleGeometry(6.98, 40), {
+      clipBias: 0.003,
+      textureWidth: 512,
+      textureHeight: 512,
+      color: 0x86d8ea
+    })
+    poolMirror.rotation.x = -Math.PI / 2
+    poolMirror.position.y = 2.16
+    g.add(poolMirror)
+    fountainReflector = poolMirror
+    camera.layers.enable(1)
+    poolMirror.getReflectionCamera(camera).layers.set(0)
+
     // pool water + under-glow + rim light
-    const disc = new THREE.Mesh(new THREE.CylinderGeometry(6.85, 6.85, 0.08, 28), waterMat)
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(7.12, 7.12, 0.08, 40), waterMat)
     disc.position.y = 2.14
+    disc.layers.set(1) // ripple overlay only on the main camera, never in the mirror pass
     g.add(disc)
     const glow = new THREE.Mesh(
       new THREE.CylinderGeometry(6.9, 6.9, 0.2, 28),
@@ -3628,6 +3648,7 @@ export function useCityScene(containerRef) {
     S(new THREE.CylinderGeometry(1.15, 0.5, 0.5, 10).translate(0, 4.5, 0), 0.95)
     const disc2 = new THREE.Mesh(new THREE.CylinderGeometry(1.02, 1.02, 0.07, 16), waterMat)
     disc2.position.y = 4.82
+    disc2.layers.set(1)
     g.add(disc2)
 
     // four supply pipes with elbow joints feeding the upper cup
@@ -4186,6 +4207,8 @@ export function useCityScene(containerRef) {
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
+    fountainReflector?.dispose()
+    fountainReflector = null
     scene.traverse((obj) => {
       if (obj.geometry) obj.geometry.dispose()
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
