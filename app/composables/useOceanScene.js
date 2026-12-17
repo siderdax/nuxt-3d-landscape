@@ -1,11 +1,26 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { useCameraMove } from './useCameraMove'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 const WATER_Y = 0
 const SUN_DIR = new THREE.Vector3(0.55, 0.2, -0.81).normalize()
 const SUN_POS = SUN_DIR.clone().multiplyScalar(340)
+const OVERVIEW_POS = new THREE.Vector3(12, 6.5, 34)
+const OVERVIEW_TARGET = new THREE.Vector3(0, 1, 0)
+
+const OCEAN_MODELS = {
+  dock: '/models/ocean/ocean-dock.glb',
+  sloop: '/models/ocean/ocean-sloop.glb',
+  hut: '/models/ocean/ocean-hut.glb',
+  buoy: '/models/ocean/ocean-buoy.glb',
+  arch: '/models/ocean/ocean-arch.glb'
+}
 
 // ---------- helpers ----------
 
@@ -75,6 +90,7 @@ void main() {
 `
 
 const WATER_FRAG = /* glsl */ `
+uniform float uTime;
 uniform vec3 uDeep;
 uniform vec3 uShallow;
 uniform vec3 uSunDir;
@@ -85,15 +101,32 @@ void main() {
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 N = normalize(vNormalW);
   float fres = pow(1.0 - abs(dot(N, V)), 3.0);
-  float pattern = sin(vWorldPos.x * 0.35 + vWorldPos.z * 0.28) * sin(vWorldPos.z * 0.4 + vWorldPos.x * 0.15);
+  float wx = vWorldPos.x;
+  float wz = vWorldPos.z;
+  float d = length(vWorldPos.xz);
+  float pattern = sin(wx * 0.35 + wz * 0.28) * sin(wz * 0.4 + wx * 0.15);
   vec3 col = mix(uDeep, uShallow, 0.35 + 0.2 * pattern);
+  // turquoise shallows around the island
+  float shallow = smoothstep(25.0, 13.4, d);
+  col = mix(col, vec3(0.15, 0.6, 0.56), shallow * 0.4);
   col = mix(col, uSunColor * 0.55, fres * 0.55);
   vec3 R = reflect(-normalize(uSunDir), N);
-  float spec = pow(max(dot(R, V), 0.0), 220.0) * 2.6;
-  float glint = pow(max(dot(R, V), 0.0), 24.0) * 0.25;
-  col += uSunColor * (spec + glint);
-  float edge = 1.0 - smoothstep(58.0, 85.0, length(vWorldPos.xz));
-  gl_FragColor = vec4(col, (0.55 + fres * 0.2) * edge);
+  float rv = max(dot(R, V), 0.0);
+  float spec = pow(rv, 220.0) * 2.6;
+  float glint = pow(rv, 24.0) * 0.25;
+  float sparkle = pow(rv, 520.0) * 4.2 * (0.55 + 0.45 * sin(wx * 2.7 + wz * 1.9 + uTime * 1.6));
+  col += uSunColor * (spec + glint + sparkle);
+  // animated seafoam ring lapping the island shoreline
+  float ang = atan(wz, wx);
+  float wob = 0.16 * sin(wx * 0.9 + uTime * 0.8) + 0.12 * sin(wz * 1.1 - uTime * 0.6) + 0.06 * sin(ang * 9.0 + uTime * 0.7);
+  float foamEdge = d - 13.32 - wob;
+  float foam = smoothstep(0.5, 0.0, abs(foamEdge));
+  float foamStreak = 0.55 + 0.45 * sin(ang * 26.0 + uTime * 0.6);
+  foam *= foamStreak;
+  col = mix(col, vec3(1.0, 0.95, 0.88), foam * 0.55);
+  float edge = 1.0 - smoothstep(62.0, 88.0, d);
+  float alpha = clamp((0.55 + fres * 0.2 + foam * 0.3) * edge, 0.0, 0.94);
+  gl_FragColor = vec4(col, alpha);
 }
 `
 
@@ -112,11 +145,23 @@ uniform vec3 uZenith;
 uniform vec3 uDeep;
 varying vec3 vDir;
 void main() {
-  float t = smoothstep(-0.04, 0.55, vDir.y);
+  vec3 d = normalize(vDir);
+  float t = smoothstep(-0.04, 0.55, d.y);
   vec3 col = mix(uHorizon, uZenith, t);
   vec3 under = mix(uDeep, uHorizon, 0.4);
-  col = mix(under, col, smoothstep(-0.15, 0.02, vDir.y));
-  float s = max(dot(vDir, normalize(uSunDir)), 0.0);
+  col = mix(under, col, smoothstep(-0.15, 0.02, d.y));
+  float s = max(dot(d, normalize(uSunDir)), 0.0);
+  // layered sunset cloud streaks near the horizon
+  if (d.y > 0.0) {
+    vec2 sp = d.xz / (d.y + 0.24);
+    float n = sin(sp.x * 1.25 + sin(sp.y * 0.9 + 0.6) * 1.7) * 0.5 + 0.5;
+    n *= sin(sp.y * 2.1 - sp.x * 0.55 + 1.9) * 0.5 + 0.5;
+    n += 0.35 * (sin(sp.x * 3.7 + sp.y * 2.3 + 0.4) * 0.5 + 0.5);
+    float cloud = smoothstep(0.52, 0.94, n) * smoothstep(0.015, 0.08, d.y) * (1.0 - smoothstep(0.4, 0.78, d.y));
+    vec3 cloudCol = mix(vec3(0.36, 0.13, 0.24), vec3(1.22, 0.52, 0.3), pow(1.0 - clamp(d.y * 2.2, 0.0, 1.0), 1.6));
+    cloudCol = mix(cloudCol, vec3(1.5, 0.82, 0.46), pow(s, 5.0) * 0.75);
+    col = mix(col, cloudCol, cloud * 0.62);
+  }
   col += vec3(1.0, 0.72, 0.42) * (pow(s, 64.0) * 1.4 + pow(s, 8.0) * 0.3);
   gl_FragColor = vec4(col, 1.0);
 }
@@ -257,6 +302,347 @@ function makeFishGeometry() {
     parts.push(tintGeo(eye, 0.07, 0.09, 0.11))
   }
   return BufferGeometryUtils.mergeGeometries(parts, false)
+}
+
+// ---------- extra marine life builders (manta ray, dolphins, crabs, perched gulls) ----------
+
+function extrudePolyYZ(pts, thickness) {
+  // polygon in (z, y) extruded along X (dorsal fins, keels)
+  const contour = pts.map(([z, y]) => new THREE.Vector2(z, y))
+  const faces = THREE.ShapeUtils.triangulateShape(contour, [])
+  const pos = []
+  const h = thickness / 2
+  for (const sx of [-h, h]) for (const [z, y] of pts) pos.push(sx, y, z)
+  const index = []
+  const n = pts.length
+  for (const [a, b, c] of faces) {
+    index.push(a, c, b)
+    index.push(n + a, n + b, n + c)
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n
+    index.push(i, j, n + j, i, n + j, n + i)
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  geo.setIndex(index)
+  geo.computeVertexNormals()
+  return geo
+}
+
+function extrudePolyXZ(pts, thickness) {
+  // polygon in (x, z) extruded along Y (flukes, pectoral fins)
+  const contour = pts.map(([x, z]) => new THREE.Vector2(x, z))
+  const faces = THREE.ShapeUtils.triangulateShape(contour, [])
+  const pos = []
+  const h = thickness / 2
+  for (const sy of [-h, h]) for (const [x, z] of pts) pos.push(x, sy, z)
+  const index = []
+  const n = pts.length
+  for (const [a, b, c] of faces) {
+    index.push(a, c, b)
+    index.push(n + a, n + b, n + c)
+  }
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n
+    index.push(i, j, n + j, i, n + j, n + i)
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+  geo.setIndex(index)
+  geo.computeVertexNormals()
+  return geo
+}
+
+function makeManta() {
+  const HALF = 2.1
+  const NU = 10, NV = 8
+  const verts = []
+  const cols = []
+  const faces = []
+  const cDark = new THREE.Color(0x1c3242)
+  const cMid = new THREE.Color(0x30536a)
+  const cLight = new THREE.Color(0x7a9ba7)
+  const tmp = new THREE.Color()
+  for (const sx of [-1, 1]) {
+    const base = verts.length / 3
+    for (let i = 0; i <= NU; i++) {
+      const u = i / NU
+      const x = sx * HALF * u
+      const centerZ = 0.32 - 0.6 * Math.pow(u, 1.5)
+      const chordHalf = 0.12 + 0.98 * Math.pow(1 - u, 0.62)
+      for (let j = 0; j <= NV; j++) {
+        const c = (j / NV) * 2 - 1
+        const z = centerZ + c * chordHalf
+        const bodyRidge = Math.pow(Math.max(0, 1 - u * 1.12), 1.6)
+        const y = (0.24 * bodyRidge + 0.05) * (1 - c * c) + 0.05 * Math.sin(u * Math.PI) * (1 - c * c)
+        verts.push(x, y, z)
+        tmp.copy(cDark).lerp(cMid, THREE.MathUtils.smoothstep(u, 0.08, 0.72))
+        tmp.lerp(cLight, THREE.MathUtils.smoothstep(u, 0.68, 1.0) * 0.72)
+        tmp.multiplyScalar(0.82 + 0.24 * Math.abs(c))
+        cols.push(tmp.r, tmp.g, tmp.b)
+      }
+    }
+    for (let i = 0; i < NU; i++) {
+      for (let j = 0; j < NV; j++) {
+        const a = base + i * (NV + 1) + j
+        const b = a + NV + 1
+        const c2 = b + 1
+        const d = a + 1
+        if (sx > 0) faces.push(a, d, c2, a, c2, b)
+        else faces.push(a, b, c2, a, c2, d)
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3))
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3))
+  geo.setIndex(faces)
+  geo.computeVertexNormals()
+  const wingMat = new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.48, metalness: 0.15, side: THREE.DoubleSide
+  })
+  const darkMat = new THREE.MeshStandardMaterial({
+    color: 0x253d4e, roughness: 0.5, metalness: 0.15, side: THREE.DoubleSide
+  })
+  const g = new THREE.Group()
+  const wings = new THREE.Mesh(geo, wingMat)
+  wings.frustumCulled = false
+  g.add(wings)
+  // tail whip
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.055, 2.1, 6), darkMat)
+  tail.rotation.x = -Math.PI / 2
+  tail.position.set(0, 0.045, -1.72)
+  g.add(tail)
+  // cephalic lobes + eyes
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x0c1114, roughness: 0.2 })
+  for (const sx of [-1, 1]) {
+    const lobe = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.52, 5), darkMat)
+    lobe.rotation.x = Math.PI / 2
+    lobe.rotation.z = sx * 0.12
+    lobe.scale.set(1, 1, 0.45)
+    lobe.position.set(sx * 0.25, 0.035, 1.32)
+    g.add(lobe)
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), eyeMat)
+    eye.position.set(sx * 0.34, 0.09, 1.02)
+    g.add(eye)
+  }
+  return { group: g, wings, basePositions: new Float32Array(geo.attributes.position.array), halfSpan: HALF }
+}
+
+function makeDolphin() {
+  const sections = [
+    [1.68, 0.0, 0.02, 0.02, 2.0],
+    [1.42, 0.0, 0.085, 0.08, 2.2],
+    [1.02, 0.02, 0.17, 0.15, 2.3],
+    [0.42, 0.03, 0.29, 0.27, 2.3],
+    [-0.3, 0.02, 0.31, 0.29, 2.3],
+    [-0.9, 0.01, 0.21, 0.2, 2.4],
+    [-1.35, 0.0, 0.11, 0.105, 2.4],
+    [-1.64, 0.0, 0.05, 0.05, 2.2]
+  ]
+  const seg = 14
+  const verts = [], cols = [], faces = []
+  const top = new THREE.Color(0x33566f)
+  const mid = new THREE.Color(0x5b7f96)
+  const belly = new THREE.Color(0xc9dbe1)
+  const tmp = new THREE.Color()
+  for (let i = 0; i < sections.length; i++) {
+    const [z, cy, hw, hh, exp] = sections[i]
+    for (let k = 0; k < seg; k++) {
+      const a = (k / seg) * Math.PI * 2
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      const x = hw * Math.sign(ca) * Math.pow(Math.abs(ca), 2 / exp)
+      const y = cy + hh * Math.sign(sa) * Math.pow(Math.abs(sa), 2 / exp)
+      verts.push(x, y, z)
+      const ty = THREE.MathUtils.clamp((y - cy) / Math.max(0.001, hh), -1, 1)
+      if (ty > 0) tmp.copy(mid).lerp(top, ty)
+      else tmp.copy(mid).lerp(belly, -ty * 0.92)
+      cols.push(tmp.r, tmp.g, tmp.b)
+    }
+  }
+  for (let i = 0; i < sections.length - 1; i++) {
+    for (let k = 0; k < seg; k++) {
+      const a = i * seg + k
+      const b = i * seg + (k + 1) % seg
+      const c = (i + 1) * seg + k
+      const d = (i + 1) * seg + (k + 1) % seg
+      faces.push(a, c, d, a, d, b)
+    }
+  }
+  const geo = new THREE.BufferGeometry()
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3))
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3))
+  geo.setIndex(faces)
+  geo.computeVertexNormals()
+  const bodyMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.34, metalness: 0.12 })
+  const finMat = new THREE.MeshStandardMaterial({
+    color: 0x35586f, roughness: 0.42, metalness: 0.1, side: THREE.DoubleSide
+  })
+  const g = new THREE.Group()
+  const body = new THREE.Mesh(geo, bodyMat)
+  body.castShadow = true
+  g.add(body)
+  // swept dorsal fin
+  g.add(new THREE.Mesh(extrudePolyYZ([
+    [-0.12, 0.25], [-0.5, 0.66], [-0.92, 0.8], [-0.78, 0.45], [-0.95, 0.16], [-0.45, 0.18]
+  ], 0.07), finMat))
+  // tail flukes
+  g.add(new THREE.Mesh(extrudePolyXZ([
+    [-0.62, -2.12], [-0.28, -1.72], [0, -1.58], [0.28, -1.72], [0.62, -2.12],
+    [0.24, -1.98], [0, -1.88], [-0.24, -1.98]
+  ], 0.05), finMat))
+  // pectoral fins
+  for (const sx of [-1, 1]) {
+    const pts = sx > 0
+      ? [[0.24, 0.65], [0.72, 0.25], [0.62, -0.12], [0.34, 0.18], [0.18, 0.45]]
+      : [[-0.24, 0.65], [-0.72, 0.25], [-0.62, -0.12], [-0.34, 0.18], [-0.18, 0.45]]
+    const pec = new THREE.Mesh(extrudePolyXZ(pts, 0.045), finMat)
+    pec.position.y = -0.12
+    pec.rotation.z = sx * -0.28
+    g.add(pec)
+  }
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x14181c, roughness: 0.2 })
+  for (const sx of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), eyeMat)
+    eye.position.set(sx * 0.2, 0.05, 0.88)
+    g.add(eye)
+  }
+  return { group: g }
+}
+
+function makeCrab() {
+  const g = new THREE.Group()
+  const shellMat = new THREE.MeshStandardMaterial({ color: 0xc9492c, roughness: 0.55 })
+  const ridgeMat = new THREE.MeshStandardMaterial({ color: 0xe07a4f, roughness: 0.55 })
+  const legMat = new THREE.MeshStandardMaterial({ color: 0xb03d24, roughness: 0.6 })
+  const clawMat = new THREE.MeshStandardMaterial({ color: 0xd85a36, roughness: 0.5 })
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x151515, roughness: 0.3 })
+  const shell = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 8), shellMat)
+  shell.scale.set(1.25, 0.55, 0.9)
+  g.add(shell)
+  const ridge = new THREE.Mesh(new THREE.SphereGeometry(0.15, 10, 6), ridgeMat)
+  ridge.scale.set(1.05, 0.42, 0.72)
+  ridge.position.y = 0.07
+  g.add(ridge)
+  // eye stalks
+  for (const sx of [-1, 1]) {
+    const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.016, 0.11, 6), legMat)
+    stalk.position.set(sx * 0.075, 0.13, 0.12)
+    stalk.rotation.x = 0.25
+    g.add(stalk)
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 6), eyeMat)
+    eye.position.set(sx * 0.075, 0.19, 0.14)
+    g.add(eye)
+  }
+  // claws
+  const claws = []
+  for (const sx of [-1, 1]) {
+    const cg = new THREE.Group()
+    cg.position.set(sx * 0.2, 0.0, 0.14)
+    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.034, 0.24, 6), legMat)
+    arm.rotation.z = sx * -1.1
+    arm.rotation.x = 0.4
+    arm.position.set(sx * 0.09, 0.02, 0.08)
+    cg.add(arm)
+    const claw = new THREE.Mesh(new THREE.SphereGeometry(0.085, 8, 6), clawMat)
+    claw.scale.set(1.25, 0.62, 0.8)
+    claw.position.set(sx * 0.19, 0.05, 0.22)
+    cg.add(claw)
+    const pincer = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.12, 5), clawMat)
+    pincer.rotation.x = Math.PI / 2
+    pincer.position.set(sx * 0.19, 0.03, 0.32)
+    cg.add(pincer)
+    g.add(cg)
+    claws.push(cg)
+  }
+  // four two-segment walking legs per side
+  const legs = []
+  for (const sx of [-1, 1]) {
+    for (let k = 0; k < 4; k++) {
+      const lg = new THREE.Group()
+      lg.position.set(sx * 0.2, 0.0, 0.1 - k * 0.075)
+      lg.rotation.y = sx * (-0.35 + k * 0.22)
+      const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.018, 0.2, 5), legMat)
+      upper.rotation.z = sx * -0.95
+      upper.position.set(sx * 0.09, -0.02, 0)
+      lg.add(upper)
+      const lower = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.014, 0.16, 5), legMat)
+      lower.rotation.z = sx * 0.35
+      lower.position.set(sx * 0.21, -0.12, 0)
+      lg.add(lower)
+      g.add(lg)
+      legs.push({ group: lg, baseYaw: lg.rotation.y, side: sx, idx: k })
+    }
+  }
+  g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+  return { group: g, claws, legs }
+}
+
+function makePerchedGull() {
+  const g = new THREE.Group()
+  const white = new THREE.MeshStandardMaterial({ color: 0xf3f1ea, roughness: 0.72 })
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0x9aa6ad, roughness: 0.75 })
+  const wingTip = new THREE.MeshStandardMaterial({ color: 0x3d454c, roughness: 0.75 })
+  const beakMat = new THREE.MeshStandardMaterial({ color: 0xe09a1c, roughness: 0.5 })
+  const eyeMat = new THREE.MeshStandardMaterial({ color: 0x17191c, roughness: 0.3 })
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 9), white)
+  body.scale.set(0.82, 1.0, 1.45)
+  body.position.set(0, 0.16, -0.02)
+  g.add(body)
+  const breast = new THREE.Mesh(new THREE.SphereGeometry(0.1, 10, 8), white)
+  breast.scale.set(0.78, 0.95, 0.9)
+  breast.position.set(0, 0.2, 0.09)
+  g.add(breast)
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.26, 5), wingTip)
+  tail.rotation.x = -Math.PI / 2 - 0.35
+  tail.scale.set(1.1, 1, 0.35)
+  tail.position.set(0, 0.1, -0.25)
+  g.add(tail)
+  for (const sx of [-1, 1]) {
+    const wing = new THREE.Mesh(new THREE.SphereGeometry(0.095, 10, 7), wingMat)
+    wing.scale.set(0.38, 0.58, 1.75)
+    wing.position.set(sx * 0.1, 0.19, -0.08)
+    wing.rotation.x = -0.55
+    wing.rotation.y = sx * -0.28
+    g.add(wing)
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.06, 9, 6), wingTip)
+    tip.scale.set(0.34, 0.5, 1.9)
+    tip.position.set(sx * 0.125, 0.1, -0.24)
+    tip.rotation.x = -0.75
+    tip.rotation.y = sx * -0.3
+    g.add(tip)
+  }
+  const neck = new THREE.Mesh(new THREE.SphereGeometry(0.07, 10, 8), white)
+  neck.position.set(0, 0.3, 0.05)
+  g.add(neck)
+  const headPivot = new THREE.Group()
+  headPivot.position.set(0, 0.36, 0.08)
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 9), white)
+  head.scale.set(0.92, 0.95, 1.08)
+  headPivot.add(head)
+  for (const sx of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.013, 8, 6), eyeMat)
+    eye.position.set(sx * 0.058, 0.018, 0.045)
+    headPivot.add(eye)
+  }
+  const beak = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.13, 7), beakMat)
+  beak.rotation.x = Math.PI / 2 + 0.12
+  beak.position.set(0, 0.0, 0.125)
+  headPivot.add(beak)
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(0.014, 6, 5), beakMat)
+  knob.position.set(0, 0.02, 0.1)
+  headPivot.add(knob)
+  g.add(headPivot)
+  for (const sx of [-1, 1]) {
+    const foot = new THREE.Mesh(new THREE.SphereGeometry(0.03, 6, 5), beakMat)
+    foot.scale.set(0.8, 0.35, 1.4)
+    foot.position.set(sx * 0.045, 0.012, 0.02)
+    g.add(foot)
+  }
+  g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+  return { group: g, head: headPivot }
 }
 
 function makeKelpGeometry() {
@@ -1048,9 +1434,41 @@ function makeLighthouse(texAssets) {
   // beam + lamp light
   const beamGroup = new THREE.Group()
   beamGroup.position.y = 5.34
-  const beamMat = new THREE.MeshBasicMaterial({
-    color: 0xffe8b0, transparent: true, opacity: 0.13,
-    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
+  const beamMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(0xffe2a6) },
+      uOpacity: { value: 0.26 }
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vN;
+      varying vec3 vV;
+      varying float vT;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vN = normalize(normalMatrix * normal);
+        vV = normalize(-mv.xyz);
+        vT = clamp((position.y + 7.5) / 15.0, 0.0, 1.0);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec3 vN;
+      varying vec3 vV;
+      varying float vT;
+      void main() {
+        // soft volumetric cone: brightest through the core, fading at silhouette edges and with distance
+        float facing = abs(dot(normalize(vN), normalize(vV)));
+        float fade = pow(1.0 - vT, 1.35) * smoothstep(0.0, 0.07, vT);
+        float a = uOpacity * pow(facing, 1.7) * fade;
+        gl_FragColor = vec4(uColor * 1.15, a);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide
   })
   const beamGeo = new THREE.CylinderGeometry(1.9, 0.04, 15, 10, 1, true)
   const beam1 = new THREE.Mesh(beamGeo, beamMat)
@@ -2338,52 +2756,103 @@ function makeGull(texAssets) {
 // ---------- scene ----------
 
 export function useOceanScene(containerRef) {
-  let renderer, scene, camera, orbit, frame, stopCameraMove
+  let renderer, scene, camera, orbit, frame, stopCameraMove, composer, bloomPass
   let disposed = false
   const autoRotate = ref(true)
+  const focusKey = ref('overview')
   const texAssets = []
+
+  // camera rig state
+  let focusController = null
+  let startFocusRef = null
+  let updateCameraFocusRef = null
+  let focusCleanup = null
+  let pendingFocus = null
 
   // state
   let fishSchools = []
   let turtle, turtleAngle = 0
   let jellies = []
   let gulls = []
+  let mantas = []
+  let dolphins = []
+  let crabs = []
+  let perchedGulls = []
   let kelpWindShader = null
   let bubbleData = null
   let beamGroup = null
   let lampLight = null
   let waterMat = null
+  let shoreFoamMat = null
+  let dock = null
+  let hut = null
+  let sloop = null
+  let arch = null
+  let buoys = []
+  let dockLights = []
+  let hutLight = null
+  let sloopLight = null
+  const hutSmoke = []
 
   function toggleAutoRotate() {
     autoRotate.value = !autoRotate.value
   }
 
+  function focusOn(key) {
+    focusController?.(key)
+  }
+
   function init() {
     if (!containerRef.value) return
+    disposed = false
+    fishSchools = []
+    jellies = []
+    gulls = []
+    mantas = []
+    dolphins = []
+    crabs = []
+    perchedGulls = []
+    buoys = []
+    dockLights = []
+    hutSmoke.length = 0
+    dock = hut = sloop = arch = null
+    hutLight = sloopLight = null
+    shoreFoamMat = null
     const container = containerRef.value
     const width = container.clientWidth
     const height = container.clientHeight
+    const dpr = Math.min(window.devicePixelRatio, 2)
 
     renderer = new THREE.WebGLRenderer({ antialias: true })
     renderer.setSize(width, height)
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    renderer.setPixelRatio(dpr)
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.15
+    renderer.toneMappingExposure = 1.08
     renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.shadowMap.type = THREE.PCFShadowMap
     container.appendChild(renderer.domElement)
 
     scene = new THREE.Scene()
-    scene.fog = new THREE.Fog(0x9ac8d8, 70, 260)
-    camera = new THREE.PerspectiveCamera(55, width / height, 0.3, 700)
-    camera.position.set(12, 6.5, 34)
+    scene.fog = new THREE.Fog(0xf0a176, 70, 265)
+    const aspect0 = width / height
+    camera = new THREE.PerspectiveCamera(aspect0 < 1 ? 60 : 55, aspect0, 0.3, 700)
+    camera.position.copy(OVERVIEW_POS)
+
+    composer = new EffectComposer(renderer)
+    composer.setPixelRatio(dpr)
+    composer.setSize(width, height)
+    composer.addPass(new RenderPass(scene, camera))
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.3, 0.5, 0.82)
+    composer.addPass(bloomPass)
+    composer.addPass(new OutputPass())
 
     orbit = new OrbitControls(camera, renderer.domElement)
-    orbit.target.set(0, 1, 0)
+    orbit.target.copy(OVERVIEW_TARGET)
     orbit.enableDamping = true
     orbit.dampingFactor = 0.05
     orbit.minDistance = 6
     orbit.maxDistance = 130
+    orbit.autoRotate = true
     orbit.autoRotateSpeed = 0.25
     stopCameraMove = useCameraMove(camera, orbit, 20)
 
@@ -2402,7 +2871,7 @@ export function useOceanScene(containerRef) {
         uniforms: {
           uSunDir: { value: SUN_DIR },
           uHorizon: { value: new THREE.Color(0xffb37a) },
-          uZenith: { value: new THREE.Color(0x28518f) },
+          uZenith: { value: new THREE.Color(0x2b4f8c) },
           uDeep: { value: new THREE.Color(0x0a2c3e) }
         },
         side: THREE.BackSide,
@@ -2411,26 +2880,36 @@ export function useOceanScene(containerRef) {
     )
     scene.add(sky)
     const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: sunTex, transparent: true, opacity: 0.95,
+      map: sunTex, transparent: true, opacity: 0.85,
       blending: THREE.AdditiveBlending, depthWrite: false
     }))
     sunSprite.position.copy(SUN_POS)
-    sunSprite.scale.setScalar(46)
+    sunSprite.scale.setScalar(44)
     scene.add(sunSprite)
+    const sunHalo = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: sunTex, color: 0xffb070, transparent: true, opacity: 0.32,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    }))
+    sunHalo.position.copy(SUN_POS)
+    sunHalo.scale.setScalar(126)
+    sunHalo.material.opacity = 0.2
+    scene.add(sunHalo)
 
     // ---- lights ----
-    scene.add(new THREE.AmbientLight(0x4a7a9a, 0.85))
-    scene.add(new THREE.HemisphereLight(0xbfe8ff, 0x0a3444, 0.5))
-    const sunLight = new THREE.DirectionalLight(0xffd9a8, 2.3)
+    scene.add(new THREE.AmbientLight(0x4a7a9a, 0.72))
+    scene.add(new THREE.HemisphereLight(0xbfe8ff, 0x0a3444, 0.52))
+    const sunLight = new THREE.DirectionalLight(0xffd9a8, 2.35)
     sunLight.position.set(90, 34, -120)
     sunLight.castShadow = true
     sunLight.shadow.mapSize.set(2048, 2048)
-    sunLight.shadow.camera.left = -45
-    sunLight.shadow.camera.right = 45
-    sunLight.shadow.camera.top = 45
-    sunLight.shadow.camera.bottom = -45
+    sunLight.shadow.camera.left = -52
+    sunLight.shadow.camera.right = 52
+    sunLight.shadow.camera.top = 52
+    sunLight.shadow.camera.bottom = -52
     sunLight.shadow.camera.near = 1
     sunLight.shadow.camera.far = 320
+    sunLight.shadow.bias = -0.0005
+    sunLight.shadow.normalBias = 0.025
     scene.add(sunLight)
 
     // ---- sea floor ----
@@ -2473,10 +2952,10 @@ export function useOceanScene(containerRef) {
       fragmentShader: WATER_FRAG,
       uniforms: {
         uTime: { value: 0 },
-        uDeep: { value: new THREE.Color(0x0d4a5c) },
-        uShallow: { value: new THREE.Color(0x1d7a86) },
+        uDeep: { value: new THREE.Color(0x0d4658) },
+        uShallow: { value: new THREE.Color(0x1c838a) },
         uSunDir: { value: SUN_DIR },
-        uSunColor: { value: new THREE.Color(0xffd9a8) }
+        uSunColor: { value: new THREE.Color(0xffc890) }
       },
       transparent: true,
       side: THREE.DoubleSide,
@@ -2504,15 +2983,45 @@ export function useOceanScene(containerRef) {
       island.receiveShadow = true
       scene.add(island)
 
-      // shoreline foam ring
+      // shoreline foam ring (pulses with the water shader foam)
+      const foamMat = new THREE.MeshBasicMaterial({ color: 0xfff4e0, transparent: true, opacity: 0.3, depthWrite: false })
       const foam = new THREE.Mesh(
-        new THREE.TorusGeometry(13.5, 0.06, 6, 72),
-        new THREE.MeshBasicMaterial({ color: 0xf5fbff, transparent: true, opacity: 0.35, depthWrite: false })
+        new THREE.TorusGeometry(13.42, 0.065, 6, 72),
+        foamMat
       )
       foam.rotation.x = Math.PI / 2
       foam.scale.set(1, 0.5, 1)
       foam.position.y = -0.02
       scene.add(foam)
+      shoreFoamMat = foamMat
+
+      // waterline rocks break up the smooth island rim
+      {
+        const shoreRockGeo = new THREE.DodecahedronGeometry(0.58, 0)
+        const shoreRockMat = new THREE.MeshStandardMaterial({ color: 0x8c8070, roughness: 0.92, flatShading: true })
+        const capacity = 34
+        const im = new THREE.InstancedMesh(shoreRockGeo, shoreRockMat, capacity)
+        const dm = new THREE.Object3D()
+        let placed = 0
+        for (let i = 0; i < capacity; i++) {
+          const a = (i / capacity) * Math.PI * 2 + (Math.random() - 0.5) * 0.1
+          // keep the harbor landing clear of shoreline boulders
+          const dA = Math.atan2(Math.sin(a - 0.7), Math.cos(a - 0.7))
+          if (Math.abs(dA) < 0.56) continue
+          const rr = 12.95 + Math.random() * 0.7
+          const s = 0.42 + Math.random() * 0.52
+          dm.position.set(Math.cos(a) * rr, islandTopY(rr) * 0.5 - 0.05, Math.sin(a) * rr)
+          dm.rotation.set(Math.random(), Math.random() * Math.PI, Math.random())
+          dm.scale.set(s * (0.85 + Math.random() * 0.45), s * (0.55 + Math.random() * 0.4), s * (0.85 + Math.random() * 0.45))
+          dm.updateMatrix()
+          im.setMatrixAt(placed++, dm.matrix)
+        }
+        im.count = placed
+        im.instanceMatrix.needsUpdate = true
+        im.castShadow = true
+        im.receiveShadow = true
+        scene.add(im)
+      }
 
       // shrub clusters
       const shrubColors = [0x3f7a45, 0x4a8a4f, 0x35703d]
@@ -2743,7 +3252,9 @@ export function useOceanScene(containerRef) {
       const schools = [
         { R: 20, y: -2.2, speed: 0.14, phase: 0, tint: 0xff8a3a, n: 60, scale: 1 },
         { R: 24, y: -3.2, speed: -0.1, phase: 2.4, tint: 0x4ab8ff, n: 60, scale: 1 },
-        { R: 15, y: -2.7, speed: 0.2, phase: 4.2, tint: 0xffc23a, n: 40, scale: 0.55 }
+        { R: 15, y: -2.7, speed: 0.2, phase: 4.2, tint: 0xffc23a, n: 40, scale: 0.55 },
+        { R: 17.5, y: -1.75, speed: 0.24, phase: 1.3, tint: 0xff6a3c, n: 36, scale: 0.4 },
+        { R: 30, y: -2.35, speed: -0.16, phase: 4.4, tint: 0x8fe2ff, n: 54, scale: 0.48 }
       ]
       for (const sc of schools) {
         const im = new THREE.InstancedMesh(fishGeo, fishMat.clone(), sc.n)
@@ -2764,6 +3275,63 @@ export function useOceanScene(containerRef) {
       }
     }
 
+    // ---- manta rays gliding over the reef ----
+    {
+      const defs = [
+        { R: 31, y: -2.0, speed: 0.06, phase: 0.4, scale: 1.0 },
+        { R: 35.5, y: -2.6, speed: -0.052, phase: 2.6, scale: 0.72 }
+      ]
+      for (const d of defs) {
+        const m = makeManta()
+        m.group.scale.setScalar(d.scale)
+        m.group.traverse((o) => { if (o.isMesh) o.frustumCulled = false })
+        scene.add(m.group)
+        mantas.push({ ...m, ...d })
+      }
+    }
+
+    // ---- leaping dolphin pod in the outer lagoon ----
+    {
+      const splashTex = makeRadialTexture(64, [
+        [0, 'rgba(255,252,244,0.85)'],
+        [0.45, 'rgba(224,242,246,0.4)'],
+        [1, 'rgba(210,235,240,0)']
+      ])
+      splashTex.colorSpace = THREE.SRGBColorSpace
+      texAssets.push(splashTex)
+      const defs = [
+        { R: 35.5, speed: 0.088, phase: 0.05, period: 7.0, scale: 1.0, lift: 2.1 },
+        { R: 41.0, speed: -0.072, phase: 0.55, period: 8.4, scale: 0.84, lift: 1.9 }
+      ]
+      for (const d of defs) {
+        const dol = makeDolphin()
+        dol.group.scale.setScalar(d.scale * 0.95)
+        scene.add(dol.group)
+        const splashMat = new THREE.SpriteMaterial({
+          map: splashTex, color: 0xeaf7fb, transparent: true, opacity: 0, depthWrite: false
+        })
+        const splash = new THREE.Sprite(splashMat)
+        splash.position.set(0, 0.06, 0)
+        splash.scale.set(1.2, 0.7, 1)
+        scene.add(splash)
+        dolphins.push({ ...dol, ...d, a0: 0.6 + d.phase * 2.0, splash })
+      }
+    }
+
+    // ---- beach crabs scuttling along the shoreline ----
+    {
+      const defs = [
+        { angle: 0.58, radius: 12.25, speed: 0.42, phase: 0.3, scale: 0.86 },
+        { angle: 2.18, radius: 12.4, speed: 0.5, phase: 2.4, scale: 0.78 }
+      ]
+      for (const d of defs) {
+        const c = makeCrab()
+        c.group.scale.setScalar(d.scale)
+        scene.add(c.group)
+        crabs.push({ ...c, ...d })
+      }
+    }
+
     // ---- sea turtle ----
     {
       const t = makeTurtle(texAssets)
@@ -2781,9 +3349,32 @@ export function useOceanScene(containerRef) {
       })
       const bubblePts = new THREE.Points(bubbleGeo, bubbleMat)
       scene.add(bubblePts)
+      // tiny companion fish escorting the turtle
+      const fryCount = 6
+      const fryMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff, vertexColors: true, roughness: 0.4, metalness: 0.2, side: THREE.DoubleSide
+      })
+      const fry = new THREE.InstancedMesh(makeFishGeometry(), fryMat, fryCount)
+      const fryOffsets = []
+      const fryTints = [0xffd36a, 0x8fe0ff, 0xffb24a, 0xcfeeff, 0xffd36a, 0x9ee6d0]
+      for (let i = 0; i < fryCount; i++) {
+        const side = i % 2 === 0 ? 1 : -1
+        fryOffsets.push(new THREE.Vector3(
+          side * (0.75 + (i % 3) * 0.25),
+          0.52 + (i % 2) * 0.16,
+          -0.7 + i * 0.3
+        ))
+        fry.setColorAt(i, new THREE.Color(fryTints[i % fryTints.length]))
+      }
+      fry.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+      fry.instanceColor.needsUpdate = true
+      fry.frustumCulled = false
+      scene.add(fry)
       turtle = {
         ...t,
         diveT: 0,
+        fry,
+        fryOffsets,
         bubbles: { pts: bubblePts, pos: bubblePos, age: bubbleAge, vel: bubbleVel, count: bubbleCount, timer: 0 }
       }
     }
@@ -2824,6 +3415,8 @@ export function useOceanScene(containerRef) {
         jellies.push({
           group: g,
           tentMat,
+          bellMat,
+          coreMat,
           base: new THREE.Vector3(
             Math.cos(i * 2.2) * (18 + (i % 3) * 7),
             -1.2 - (i % 3) * 0.8,
@@ -2835,16 +3428,18 @@ export function useOceanScene(containerRef) {
       }
     }
 
-    // ---- gulls ----
-    for (let i = 0; i < 7; i++) {
+    // ---- gulls (high soarers + low gliders skimming the water) ----
+    for (let i = 0; i < 9; i++) {
       const gull = makeGull(texAssets)
       scene.add(gull.group)
+      const low = i >= 7
       gulls.push({
         ...gull,
-        R: 11 + i * 2.2,
-        y: 7.5 + i * 1.6,
-        speed: 0.4 + i * 0.05,
-        phase: i * 1.3
+        R: low ? 17 + (i - 7) * 6 : 11 + i * 2.2,
+        y: low ? 2.6 + (i - 7) * 0.7 : 7.5 + i * 1.6,
+        speed: low ? 0.34 + (i - 7) * 0.06 : 0.4 + i * 0.05,
+        phase: i * 1.3,
+        low
       })
     }
 
@@ -2877,12 +3472,20 @@ export function useOceanScene(containerRef) {
       bubbleData = { pts, vels, vents, ventIdx }
     }
 
+    loadOceanAssets()
+    setupCameraFocus()
+
     const onResize = () => {
       const w = container.clientWidth
       const h = container.clientHeight
+      const curDpr = Math.min(window.devicePixelRatio, 2)
       camera.aspect = w / h
+      camera.fov = camera.aspect < 1 ? 60 : 55
       camera.updateProjectionMatrix()
+      renderer.setPixelRatio(curDpr)
       renderer.setSize(w, h)
+      composer.setPixelRatio(curDpr)
+      composer.setSize(w, h)
     }
     window.addEventListener('resize', onResize)
     dispose.onCleanup = () => {
@@ -2907,7 +3510,6 @@ export function useOceanScene(containerRef) {
       clock.last = now
       const t = clock.last / 1000
 
-      orbit.autoRotate = autoRotate.value
       if (waterMat) waterMat.uniforms.uTime.value = t
       if (kelpWindShader) kelpWindShader.uniforms.uTime.value = t
       for (const j of jellies) {
@@ -2961,6 +3563,25 @@ export function useOceanScene(containerRef) {
         _q.setFromUnitVectors(Z_AXIS, _n)
         turtle.group.quaternion.copy(_q)
         turtle.group.rotateZ(0.12 + diveT * 0.18)
+        // companion fry hovering around the shell
+        if (turtle.fry) {
+          const tq = turtle.group.quaternion
+          for (let i = 0; i < turtle.fryOffsets.length; i++) {
+            const o = turtle.fryOffsets[i]
+            _v.copy(o).applyQuaternion(tq).add(turtle.group.position)
+            _v.x += Math.sin(t * 1.9 + i * 1.7) * 0.22
+            _v.y += Math.sin(t * 2.4 + i * 0.9) * 0.1
+            _v.z += Math.cos(t * 1.6 + i * 1.3) * 0.24
+            dummy.position.copy(_v)
+            dummy.quaternion.copy(tq)
+            _qt.setFromAxisAngle(Z_AXIS, Math.sin(t * 7.5 + i * 1.1) * 0.2 + Math.PI * 0.12)
+            dummy.quaternion.multiply(_qt)
+            dummy.scale.setScalar(0.36 + (i % 3) * 0.05)
+            dummy.updateMatrix()
+            turtle.fry.setMatrixAt(i, dummy.matrix)
+          }
+          turtle.fry.instanceMatrix.needsUpdate = true
+        }
         // head: turn + dive/surface nod, slow jaw breathing
         turtle.head.rotation.y = Math.sin(t * 0.5) * 0.18
         turtle.head.rotation.x = (0.5 - diveT) * 0.6 + Math.sin(t * 0.3) * 0.08
@@ -3021,18 +3642,82 @@ export function useOceanScene(containerRef) {
         const sy = 1 - p * 0.2
         j.group.scale.set(s, sy, s)
         j.group.rotation.y = t * 0.2 + j.phase
+        const glow = 0.5 + 0.5 * Math.sin(t * 2.3 + j.phase * 1.7)
+        if (j.bellMat) j.bellMat.emissiveIntensity = 0.3 + glow * 0.55
+        if (j.coreMat) j.coreMat.emissiveIntensity = 0.7 + glow * 0.85
       }
 
-      // gulls (shoulder + elbow wing kinematics)
+      // gulls (shoulder + elbow wing kinematics, with intermittent glides)
       for (const g of gulls) {
         const a = t * g.speed + g.phase
         g.group.position.set(Math.cos(a) * g.R, g.y + Math.sin(t * 0.7 + g.phase) * 0.6, Math.sin(a) * g.R)
         g.group.rotation.y = -a
-        const flap = Math.sin(t * 7 + g.phase) * 0.5
-        g.pivotL.rotation.z = 0.15 + flap
-        g.pivotR.rotation.z = 0.15 + flap
-        g.elbowL.rotation.z = 0.30 + flap * 0.7
-        g.elbowR.rotation.z = 0.30 + flap * 0.7
+        const glideCycle = Math.sin(t * (g.low ? 0.6 : 0.42) + g.phase * 2.1)
+        const gl = THREE.MathUtils.smoothstep(glideCycle, 0.1, 0.75) * (g.low ? 0.85 : 0.55)
+        const flap = Math.sin(t * 7 + g.phase) * 0.5 * (1 - gl * 0.85)
+        const dihedral = 0.15 + gl * 0.2
+        g.pivotL.rotation.z = dihedral + flap
+        g.pivotR.rotation.z = dihedral + flap
+        g.elbowL.rotation.z = 0.30 + gl * 0.16 + flap * 0.7
+        g.elbowR.rotation.z = 0.30 + gl * 0.16 + flap * 0.7
+        g.group.rotation.z = Math.sin(t * 0.5 + g.phase * 1.4) * (g.low ? 0.2 : 0.12)
+      }
+
+      // manta rays: wing undulation + slow banking circuits over the reef
+      for (const m of mantas) {
+        const a = t * m.speed + m.phase
+        const x = Math.cos(a) * m.R
+        const z = Math.sin(a) * m.R
+        m.group.position.set(x, m.y + Math.sin(t * 0.3 + m.phase) * 0.32, z)
+        const sgn = m.speed < 0 ? -1 : 1
+        _n.set(-Math.sin(a) * sgn, 0, Math.cos(a) * sgn)
+        _q.setFromUnitVectors(Z_AXIS, _n)
+        m.group.quaternion.copy(_q)
+        m.group.rotateZ(Math.sin(t * 0.42 + m.phase) * 0.07)
+        m.group.rotateX(Math.sin(t * 0.5 + m.phase * 1.3) * 0.045)
+        const posAttr = m.wings.geometry.attributes.position
+        const arr = posAttr.array
+        const base = m.basePositions
+        for (let i = 0; i < arr.length; i += 3) {
+          const u = Math.abs(base[i]) / m.halfSpan
+          const wave = Math.sin(t * 1.85 * sgn + m.phase - u * 2.2)
+          arr[i + 1] = base[i + 1] + wave * 0.38 * Math.pow(u, 1.65)
+        }
+        posAttr.needsUpdate = true
+        m.wings.geometry.computeVertexNormals()
+      }
+
+      // dolphins: arcing leaps along the outer lagoon
+      for (const d of dolphins) {
+        const sign = d.speed < 0 ? -1 : 1
+        const a = d.a0 + t * d.speed
+        const x = Math.cos(a) * d.R
+        const z = Math.sin(a) * d.R
+        const p = (((t / d.period + d.phase) % 1) + 1) % 1
+        const leapPhase = 0.4
+        let y, pitch
+        if (p < leapPhase) {
+          const u = p / leapPhase
+          const env = Math.pow(Math.sin(Math.PI * u), 1.3)
+          y = -1.05 + d.lift * env
+          const dydu = d.lift * 1.3 * Math.pow(Math.max(1e-4, Math.sin(Math.PI * u)), 0.3) * Math.cos(Math.PI * u) * Math.PI
+          const vy = dydu / (leapPhase * d.period)
+          const vh = d.R * Math.abs(d.speed)
+          pitch = -Math.atan2(vy, vh)
+        } else {
+          y = -1.05 + Math.sin((p - leapPhase) * Math.PI * 2) * 0.08
+          pitch = 0
+        }
+        d.group.position.set(x, y, z)
+        _n.set(-Math.sin(a) * sign, 0, Math.cos(a) * sign)
+        _q.setFromUnitVectors(Z_AXIS, _n)
+        d.group.quaternion.copy(_q)
+        d.group.rotateX(pitch)
+        d.group.rotateZ(Math.sin(t * 2.1 + d.phase * 9) * 0.09)
+        const nearSurface = p < leapPhase ? Math.max(0, 1 - Math.sin(Math.PI * (p / leapPhase)) * 1.2) : 1
+        d.splash.position.set(x, 0.06, z)
+        d.splash.material.opacity = 0.05 + 0.36 * nearSurface
+        d.splash.scale.set(1.0 + nearSurface * 1.7, 0.55 + nearSurface * 0.55, 1)
       }
 
       // bubbles
@@ -3051,16 +3736,456 @@ export function useOceanScene(containerRef) {
         bubbleData.pts.geometry.attributes.position.needsUpdate = true
       }
 
+      updateOceanLife(t, CLOCK_DELTA)
+
       orbit.update()
-      renderer.render(scene, camera)
+      updateCameraFocusRef?.(CLOCK_DELTA)
+      composer.render()
     }
     animate()
+  }
+
+  // ---------- Blender harbor hero assets + golden-hour life ----------
+
+  function refreshPendingFocus() {
+    if (pendingFocus === 'harbor' && dock && hut && sloop) {
+      pendingFocus = null
+      startFocusRef?.('harbor')
+    }
+  }
+
+  function failHarborAsset(name, err) {
+    console.warn(`[ocean] ${name} GLB failed to load`, err)
+    if (pendingFocus === 'harbor' && (!dock || !hut || !sloop)) {
+      pendingFocus = null
+      startFocusRef?.('lagoon')
+    }
+  }
+
+  function loadOceanAssets() {
+    const loader = new GLTFLoader()
+    const load = (url) => loader.loadAsync(url)
+    const UP = new THREE.Vector3(0, 1, 0)
+
+    // shared soft sprites: lantern glow + chimney smoke
+    const glowTex = makeRadialTexture(64, [
+      [0, 'rgba(255,244,214,1)'],
+      [0.32, 'rgba(255,196,110,0.62)'],
+      [1, 'rgba(255,150,60,0)']
+    ])
+    glowTex.colorSpace = THREE.SRGBColorSpace
+    texAssets.push(glowTex)
+    const smokeTex = makeRadialTexture(64, [
+      [0, 'rgba(238,233,224,0.62)'],
+      [0.55, 'rgba(198,192,184,0.26)'],
+      [1, 'rgba(170,166,160,0)']
+    ])
+    smokeTex.colorSpace = THREE.SRGBColorSpace
+    texAssets.push(smokeTex)
+
+    const addWarmLight = (parent, x, y, z, intensity, distance, color = 0xffbe7c) => {
+      const light = new THREE.PointLight(color, intensity, distance, 2)
+      light.position.set(x, y, z)
+      parent.add(light)
+      return light
+    }
+
+    const plantPerched = (parent, x, y, z, yaw, scale, phase) => {
+      const g = makePerchedGull()
+      g.group.position.set(x, y, z)
+      g.group.rotation.y = yaw
+      g.group.scale.setScalar(scale)
+      parent.add(g.group)
+      perchedGulls.push({ head: g.head, phase })
+    }
+
+    // ---- weathered sea arch on the horizon ----
+    load(OCEAN_MODELS.arch).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      group.position.set(-36, -0.25, -30)
+      group.rotation.y = 0.55
+      group.scale.setScalar(1.12)
+      scene.add(group)
+      arch = { group }
+    }).catch((err) => console.warn('[ocean] arch GLB failed to load', err))
+
+    // ---- timber pier reaching out from the harbor beach ----
+    load(OCEAN_MODELS.dock).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const angle = 0.85
+      const dirX = Math.cos(angle)
+      const dirZ = Math.sin(angle)
+      const yaw = Math.atan2(dirX, dirZ)
+      group.position.set(dirX * 14.0, 0, dirZ * 14.0)
+      group.rotation.y = yaw
+      scene.add(group)
+      dock = { group, x: group.position.x, z: group.position.z, dirX, dirZ, yaw }
+      // lantern centers from the Blender model (Blender z-up/y -> Three y-up/-z)
+      const lanterns = [
+        [-0.55, 1.84, 2.0, 14, 11, 0.0],
+        [-0.55, 1.84, 7.35, 12, 11, 1.4],
+        [0.55, 1.84, 8.55, 14, 12, 2.6],
+        [1.04, 1.82, -0.45, 11, 9, 3.4]
+      ]
+      for (const [lx, ly, lz, inten, dist, phase] of lanterns) {
+        const light = addWarmLight(group, lx, ly, lz, inten, dist, 0xffb970)
+        dockLights.push({ light, base: inten, phase })
+      }
+      plantPerched(group, -0.99, 1.8, 9.55, 0.5, 1.22, 0.3)
+      plantPerched(group, 0.99, 1.8, 9.55, 2.4, 1.12, 2.2)
+      refreshPendingFocus()
+    }).catch((err) => failHarborAsset('dock', err))
+
+    // ---- beach harbor hut with glowing hatch, side window and chimney ----
+    load(OCEAN_MODELS.hut).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const angle = 0.4
+      const ax = Math.cos(angle)
+      const az = Math.sin(angle)
+      const x = ax * 9.9
+      const z = az * 9.9
+      const yaw = Math.atan2(ax, az)
+      const baseY = 0.48
+      group.position.set(x, baseY, z)
+      group.rotation.y = yaw
+      scene.add(group)
+      hut = { group, x, y: baseY, z, yaw }
+      hutLight = addWarmLight(group, 0.55, 2.0, 1.55, 15, 11, 0xffb46c)
+      // chimney smoke rises from the stovepipe (Blender 1.15, 0.78, ~4.95)
+      const smokeBase = new THREE.Vector3(1.15, 4.95, -0.78).applyAxisAngle(UP, yaw).add(group.position)
+      for (let i = 0; i < 6; i++) {
+        const mat = new THREE.SpriteMaterial({
+          map: smokeTex, color: 0xe0d2bc, transparent: true, opacity: 0.22, depthWrite: false
+        })
+        const sp = new THREE.Sprite(mat)
+        sp.position.copy(smokeBase)
+        sp.scale.setScalar(0.8)
+        scene.add(sp)
+        hutSmoke.push({ sprite: sp, base: smokeBase.clone(), phase: i / 6 })
+      }
+      plantPerched(group, 0.85, 4.13, 0.05, 0.35, 1.25, 1.1)
+      refreshPendingFocus()
+    }).catch((err) => failHarborAsset('hut', err))
+
+    // ---- cedar sailing sloop moored alongside the pier end ----
+    load(OCEAN_MODELS.sloop).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const baseX = 11.7
+      const baseZ = 17.4
+      const baseY = 0.05
+      const baseYaw = 0.72
+      group.position.set(baseX, baseY, baseZ)
+      group.rotation.y = baseYaw
+      scene.add(group)
+      sloop = { group, baseX, baseY, baseZ, baseYaw, phase: 0.8 }
+      sloopLight = addWarmLight(group, 0, 1.55, -3.0, 8, 8, 0xffb970)
+      plantPerched(group, 0.5, 1.53, -3.12, 2.6, 1.1, 3.3)
+      refreshPendingFocus()
+    }).catch((err) => failHarborAsset('sloop', err))
+
+    // ---- bobbing harbor buoys marking the channel approach ----
+    load(OCEAN_MODELS.buoy).then((gltf) => {
+      if (disposed) return
+      const template = gltf.scene
+      template.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const defs = [
+        { x: -17.5, z: 15.5, yaw: 0.4, phase: 0.2 },
+        { x: 26.0, z: 5.5, yaw: 2.1, phase: 2.0 }
+      ]
+      defs.forEach((def, i) => {
+        const group = i === 0 ? template : template.clone(true)
+        group.position.set(def.x, 0.04, def.z)
+        group.rotation.y = def.yaw
+        scene.add(group)
+        const light = addWarmLight(group, 0, 2.35, 0, 30, 16, 0xffc070)
+        const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: glowTex, color: 0xffb860, transparent: true, opacity: 0.55,
+          blending: THREE.AdditiveBlending, depthWrite: false
+        }))
+        halo.position.set(0, 2.36, 0)
+        halo.scale.setScalar(2.8)
+        group.add(halo)
+        buoys.push({ group, baseX: def.x, baseZ: def.z, baseY: 0.04, baseYaw: def.yaw, phase: def.phase, light, halo })
+      })
+    }).catch((err) => console.warn('[ocean] buoy GLB failed to load', err))
+  }
+
+  function updateOceanLife(elapsed, delta) {
+    if (sloop) {
+      const s = sloop
+      s.group.position.y = s.baseY + Math.sin(elapsed * 0.95 + s.phase) * 0.055
+      s.group.rotation.y = s.baseYaw + Math.sin(elapsed * 0.28 + s.phase) * 0.025
+      s.group.rotation.x = Math.sin(elapsed * 0.78 + s.phase) * 0.028
+      s.group.rotation.z = Math.sin(elapsed * 0.88 + s.phase * 1.3) * 0.05
+      if (sloopLight) sloopLight.intensity = 8 + Math.sin(elapsed * 7.1 + 1.1) * 1.2 + Math.sin(elapsed * 12.7) * 0.6
+    }
+    for (const b of buoys) {
+      b.group.position.y = b.baseY + Math.sin(elapsed * 0.95 + b.phase) * 0.055
+      b.group.rotation.y = b.baseYaw + Math.sin(elapsed * 0.3 + b.phase) * 0.12
+      b.group.rotation.x = Math.sin(elapsed * 0.8 + b.phase) * 0.06
+      b.group.rotation.z = Math.sin(elapsed * 0.95 + b.phase * 1.4) * 0.07
+      const blink = 0.3 + 0.7 * Math.pow(Math.max(0, Math.sin(elapsed * 1.8 + b.phase)), 2.2)
+      b.light.intensity = 5 + 27 * blink
+      b.halo.material.opacity = 0.16 + 0.62 * blink
+      const hs = 2.0 + blink * 1.4
+      b.halo.scale.set(hs, hs, 1)
+    }
+    for (const d of dockLights) {
+      d.light.intensity = d.base * (0.9 + 0.08 * Math.sin(elapsed * 6.2 + d.phase) + 0.04 * Math.sin(elapsed * 13.4 + d.phase * 1.7))
+    }
+    if (hutLight) hutLight.intensity = 17 + Math.sin(elapsed * 6.1 + 0.6) * 1.6 + Math.sin(elapsed * 13.7) * 0.8
+    for (const s of hutSmoke) {
+      const f = (elapsed * 0.17 + s.phase) % 1
+      s.sprite.position.set(
+        s.base.x + f * 1.9 + Math.sin(elapsed * 0.7 + f * 6.5 + s.phase * 9) * 0.28,
+        s.base.y + f * 3.4,
+        s.base.z + f * 0.9 + Math.cos(elapsed * 0.55 + f * 5) * 0.24
+      )
+      const sc = 0.55 + f * 2.4
+      s.sprite.scale.set(sc, sc, 1)
+      s.sprite.material.opacity = 0.26 * Math.sin(Math.PI * f) * (1 - f * 0.5)
+    }
+    for (const c of crabs) {
+      const a = c.angle + Math.sin(elapsed * c.speed + c.phase) * 0.085
+      const x = Math.cos(a) * c.radius
+      const z = Math.sin(a) * c.radius
+      c.group.position.set(x, islandTopY(c.radius) + 0.19, z)
+      c.group.rotation.y = a + Math.PI / 2 + Math.sin(elapsed * 2.1 + c.phase) * 0.24
+      for (const l of c.legs) {
+        const w = Math.sin(elapsed * 7.2 + l.idx * 1.6 + c.phase + l.side * 0.6)
+        l.group.rotation.y = l.baseYaw + w * 0.24
+        l.group.position.y = w > 0.25 ? 0.025 : -0.008
+      }
+      for (let i = 0; i < c.claws.length; i++) {
+        const snap = Math.max(0, Math.sin(elapsed * 1.6 + c.phase + i * 1.9))
+        c.claws[i].rotation.x = -0.12 + snap * 0.3
+        c.claws[i].rotation.y = Math.sin(elapsed * 1.1 + c.phase + i) * 0.12
+      }
+    }
+    for (const pg of perchedGulls) {
+      const look = Math.sin(elapsed * 0.42 + pg.phase) + 0.45 * Math.sin(elapsed * 1.35 + pg.phase * 2.1)
+      pg.head.rotation.y = look * 0.42
+      pg.head.rotation.x = Math.sin(elapsed * 0.9 + pg.phase * 1.7) * 0.09 + Math.max(0, Math.sin(elapsed * 0.23 + pg.phase)) * 0.12
+    }
+    if (shoreFoamMat) shoreFoamMat.opacity = 0.23 + 0.1 * Math.sin(elapsed * 1.15)
+  }
+
+  function setupCameraFocus() {
+    const VIEW_DEFS = {
+      overview: { following: null },
+      lagoon: { following: null },
+      lighthouse: { following: null },
+      harbor: { following: null },
+      turtle: { following: 'turtle' },
+      reef: { following: null }
+    }
+    const camAnim = {
+      tween: null, followKey: null,
+      prevAnchor: new THREE.Vector3(), prevQuat: new THREE.Quaternion()
+    }
+    const _viewPos = new THREE.Vector3()
+    const _viewTgt = new THREE.Vector3()
+    const _viewAnchor = new THREE.Vector3()
+    const _viewQuat = new THREE.Quaternion()
+    const _viewCurQuat = new THREE.Quaternion()
+    const _viewInvQuat = new THREE.Quaternion()
+    const _viewDq = new THREE.Quaternion()
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+
+    function getViewPose(key, outPos, outTarget) {
+      const aspect = camera.aspect
+      const portrait = aspect < 1
+      if (key === 'overview') {
+        outTarget.copy(OVERVIEW_TARGET)
+        outPos.copy(OVERVIEW_POS)
+        if (portrait) {
+          const pull = Math.min(1.55, 1 / Math.max(0.64, Math.sqrt(aspect)))
+          outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
+          outPos.y += 2.2
+        }
+        return
+      }
+      if (key === 'lagoon') {
+        outTarget.set(1.2, 2.3, -1)
+        outPos.set(6.5, 2.9, 29.5)
+        if (portrait) {
+          outTarget.set(1.0, 2.4, -1)
+          outPos.set(4.5, 5.6, 38)
+        }
+        return
+      }
+      if (key === 'lighthouse') {
+        outTarget.set(LH_ANCHOR_X, 4.2, LH_ANCHOR_Z)
+        outPos.set(8.4, 5.8, 10.2)
+        if (portrait) outPos.set(11.5, 8.8, 15.5)
+        return
+      }
+      if (key === 'harbor') {
+        outTarget.set(9.8, 2.1, 12.2)
+        outPos.set(25.0, 6.4, 30.5)
+        if (portrait) {
+          outTarget.set(10.0, 2.3, 12.5)
+          outPos.set(29.0, 8.8, 36.0)
+        }
+        return
+      }
+      if (key === 'turtle' && turtle) {
+        turtle.group.getWorldQuaternion(_viewQuat)
+        const lift = portrait ? 1.18 : 1
+        outTarget.copy(turtle.group.position).add(new THREE.Vector3(0, 0.35, 0.8).applyQuaternion(_viewQuat))
+        outPos.copy(turtle.group.position).add(new THREE.Vector3(4.6 * lift, 3.8 * lift, -8.6 * lift).applyQuaternion(_viewQuat))
+        return
+      }
+      if (key === 'reef') {
+        // lower over the water near the island rim, looking outward across the coral / kelp ring with the horizon at the top
+        if (portrait) {
+          outPos.set(-17.1, 5.8, 11.4)
+          outTarget.set(-31.4, -2.2, 13.0)
+        } else {
+          outPos.set(-15.7, 4.2, 10.5)
+          outTarget.set(-29.8, -2.6, 14.1)
+        }
+        return
+      }
+      outTarget.copy(OVERVIEW_TARGET)
+      outPos.copy(OVERVIEW_POS)
+    }
+
+    function getFollowAnchor(key, out) {
+      if (key === 'turtle' && turtle) return out.copy(turtle.group.position)
+      getViewPose(key, _viewPos, out)
+      return out
+    }
+
+    function getFollowOrientation(key, out) {
+      if (key === 'turtle' && turtle) return out.copy(turtle.group.quaternion)
+      return out.identity()
+    }
+
+    function updateCameraFocus(delta) {
+      orbit.autoRotate = autoRotate.value && !camAnim.tween
+      if (camAnim.tween) {
+        const tw = camAnim.tween
+        tw.t = Math.min(1, tw.t + delta / tw.dur)
+        getViewPose(tw.key, _viewPos, _viewTgt)
+        const k = easeInOutCubic(tw.t)
+        camera.position.lerpVectors(tw.fromPos, _viewPos, k)
+        orbit.target.lerpVectors(tw.fromTgt, _viewTgt, k)
+        if (tw.t >= 1) {
+          camAnim.tween = null
+          if (VIEW_DEFS[tw.key].following) {
+            camAnim.followKey = tw.key
+            getFollowAnchor(tw.key, camAnim.prevAnchor)
+            getFollowOrientation(tw.key, camAnim.prevQuat)
+          }
+        }
+        return
+      }
+      if (camAnim.followKey) {
+        const key = camAnim.followKey
+        getFollowAnchor(key, _viewAnchor)
+        getFollowOrientation(key, _viewCurQuat)
+        _viewInvQuat.copy(camAnim.prevQuat).invert()
+        _viewDq.copy(_viewCurQuat).multiply(_viewInvQuat)
+        camera.position.sub(camAnim.prevAnchor).applyQuaternion(_viewDq).add(_viewAnchor)
+        orbit.target.sub(camAnim.prevAnchor).applyQuaternion(_viewDq).add(_viewAnchor)
+        camAnim.prevAnchor.copy(_viewAnchor)
+        camAnim.prevQuat.copy(_viewCurQuat)
+      }
+    }
+
+    function startFocus(key) {
+      const def = VIEW_DEFS[key]
+      if (!def || !camera || !orbit) return
+      focusKey.value = key
+      autoRotate.value = key === 'overview'
+      orbit.autoRotate = false
+      camAnim.tween = {
+        key, t: 0, dur: 1.6,
+        fromPos: camera.position.clone(),
+        fromTgt: orbit.target.clone()
+      }
+      camAnim.followKey = null
+    }
+    startFocusRef = startFocus
+
+    focusController = (key) => {
+      if (!VIEW_DEFS[key] || !camera || !orbit) return
+      if (key === 'harbor' && !(dock && hut && sloop)) {
+        pendingFocus = 'harbor'
+        focusKey.value = 'harbor'
+        autoRotate.value = false
+        orbit.autoRotate = false
+        return
+      }
+      pendingFocus = null
+      startFocus(key)
+    }
+
+    const cancelFocusTween = () => {
+      pendingFocus = null
+      if (!camAnim.tween) return
+      const key = camAnim.tween.key
+      camAnim.tween = null
+      if (VIEW_DEFS[key]?.following) {
+        camAnim.followKey = key
+        getFollowAnchor(key, camAnim.prevAnchor)
+        getFollowOrientation(key, camAnim.prevQuat)
+      }
+    }
+    const onFocusPointer = () => cancelFocusTween()
+    const onFocusWheel = () => cancelFocusTween()
+    const onFocusKeyDown = (e) => {
+      if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) return
+      if (camAnim.tween || camAnim.followKey || pendingFocus) {
+        pendingFocus = null
+        camAnim.tween = null
+        camAnim.followKey = null
+        if (focusKey.value !== 'overview' && focusKey.value !== 'free') focusKey.value = 'free'
+      }
+    }
+    renderer.domElement.addEventListener('pointerdown', onFocusPointer)
+    renderer.domElement.addEventListener('wheel', onFocusWheel, { passive: true })
+    window.addEventListener('keydown', onFocusKeyDown)
+    updateCameraFocusRef = updateCameraFocus
+    focusCleanup = () => {
+      renderer?.domElement?.removeEventListener('pointerdown', onFocusPointer)
+      renderer?.domElement?.removeEventListener('wheel', onFocusWheel)
+      window.removeEventListener('keydown', onFocusKeyDown)
+    }
   }
 
   function dispose() {
     disposed = true
     cancelAnimationFrame(frame)
     dispose.onCleanup?.()
+    dispose.onCleanup = null
+    focusCleanup?.()
+    focusCleanup = null
+    focusController = null
+    startFocusRef = null
+    updateCameraFocusRef = null
+    pendingFocus = null
+    dock = hut = sloop = arch = null
+    buoys = []
+    dockLights = []
+    hutSmoke.length = 0
+    hutLight = sloopLight = null
+    fishSchools = []
+    jellies = []
+    gulls = []
+    mantas = []
+    dolphins = []
+    crabs = []
+    perchedGulls = []
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
@@ -3069,10 +4194,15 @@ export function useOceanScene(containerRef) {
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
       for (const m of mats) m?.dispose?.()
     })
+    composer?.passes?.slice().forEach((pass) => pass.dispose?.())
+    composer?.dispose?.()
+    composer = null
+    bloomPass = null
     for (const t of texAssets) t.dispose()
+    texAssets.length = 0
     renderer?.dispose()
     renderer = scene = camera = orbit = null
   }
 
-  return { init, dispose, autoRotate, toggleAutoRotate }
+  return { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey }
 }

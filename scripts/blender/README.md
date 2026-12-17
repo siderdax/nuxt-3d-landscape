@@ -20,6 +20,16 @@ These scripts build the Blender-authored GLB assets used by `app/composables/use
 | `build_lake_canoe.py` | `public/models/lake/lake-canoe.glb` — lofted cedar canoe with gunwales, ribs, thwarts, yoke and stowed paddles |
 | `build_lake_launch.py` | `public/models/lake/lake-launch.glb` — classic steam launch with red hull, canopy cabin, smokestack, bowsprit and stern flag |
 
+## Ocean
+
+| Script | Output |
+| --- | --- |
+| `build_ocean_dock.py` | `public/models/ocean/ocean-dock.glb` — weathered timber pier on pilings with lantern posts, railings, crates, barrels and lobster pots |
+| `build_ocean_hut.py` | `public/models/ocean/ocean-hut.glb` — beach harbor hut on a stone foundation with corrugated coral roof, striped awning, glowing serving hatch, weathervane fish and stone steps |
+| `build_ocean_sloop.py` | `public/models/ocean/ocean-sloop.glb` — cedar-strip sailing sloop (teal hull, coral-striped sails, mast, boom, bowsprit, cockpit helm and lanterns) |
+| `build_ocean_buoy.py` | `public/models/ocean/ocean-buoy.glb` — red harbor buoy with brass cage, bell and emissive beacon lamp |
+| `build_ocean_arch.py` | `public/models/ocean/ocean-arch.glb` — low-poly sea-stack rock arch and jagged spire for the horizon silhouette |
+
 `city_common.py` holds the shared modelling helpers (materials, superellipse lofting, bevelled primitives, prism extrusions, wheel builder and GLB export).
 
 ## Conventions
@@ -29,6 +39,7 @@ These scripts build the Blender-authored GLB assets used by `app/composables/use
 - Material names matter to the runtime: `BodyPaint` is cloned and recoloured per car, and wheels are looked up by `wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR`.
 - Emissive materials (`LightWhite`, `LightRed`, `NeonCyan`, `NeonPink`, `RoofSign`, `ThrusterGlow`, `GlassLit`) are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
 - Lake buildings front toward `-Y` in Blender (`+Z` in Three.js), and the launch/canoe bow points toward `-Y`. Lake emissive materials (`GlassWarm`, `Bulb`, `Lantern`) bloom via the landscape composer; smoke and wake sprites are added procedurally at runtime.
+- Ocean assets follow the same Z-up, forward-toward-`-Y` convention (dock steps at `+Y` shore end, dock extends toward `-Y`; hut front faces `-Y`; sloop/buoy origin at the waterline). Ocean emissive materials (`LanternGlow`, `GlassWarm`) feed the bloom composer; dock/hut/sloop/buoy point lights, chimney smoke and perched gulls are attached at runtime.
 
 ## Rebuilding
 
