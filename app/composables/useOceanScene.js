@@ -61,7 +61,9 @@ varying vec3 vNormalW;
 varying vec4 vReflUv;
 void main() {
   vec3 pos = position;
-  vReflUv = uReflectionMatrix * vec4(position, 1.0);
+  // mirror local plane is XY (mesh rotated -90° about X); water geometry is baked horizontal,
+  // so map local (x, 0, z) -> mirror local (x, -z, 0) before projecting through textureMatrix
+  vReflUv = uReflectionMatrix * vec4(position.x, -position.z, 0.0, 1.0);
   float h = 0.0;
   float dhx = 0.0;
   float dhz = 0.0;
@@ -2964,14 +2966,13 @@ export function useOceanScene(containerRef) {
     // Hidden Reflector mesh renders the mirrored scene into its render target; the visible
     // water shader samples that target, so the underwater reef/floor stays visible through it.
     {
-      const mirrorGeo = new THREE.PlaneGeometry(170, 170)
-      mirrorGeo.rotateX(-Math.PI / 2)
-      const mirror = new Reflector(mirrorGeo, {
+      const mirror = new Reflector(new THREE.PlaneGeometry(170, 170), {
         clipBias: 0.003,
         textureWidth: 1024,
         textureHeight: 1024,
         color: 0xffffff
       })
+      mirror.rotation.x = -Math.PI / 2 // Reflector derives its mirror normal from the mesh rotation
       mirror.position.set(0, WATER_Y, 0)
       mirror.material.colorWrite = false
       mirror.material.depthWrite = false
@@ -3778,6 +3779,9 @@ export function useOceanScene(containerRef) {
 
       orbit.update()
       updateCameraFocusRef?.(CLOCK_DELTA)
+      // keep the orbit camera above the waterline / island canopy so it can't dip under the world
+      const camFloor = Math.max(WATER_Y + 1.05, islandTopY(Math.hypot(camera.position.x, camera.position.z)) + 0.9)
+      if (camera.position.y < camFloor) camera.position.y = camFloor
       composer.render()
     }
     animate()
