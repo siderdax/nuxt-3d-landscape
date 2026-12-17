@@ -2,6 +2,11 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { useCameraMove } from './useCameraMove'
 
 // Simple 2D value noise (no external dependency)
@@ -54,6 +59,60 @@ class SimpleNoise {
     }
     return val
   }
+}
+
+// ---------- golden-hour sky + shared sprite helpers ----------
+
+const GOLDEN_SKY_VERT = /* glsl */ `
+varying vec3 vDir;
+void main() {
+  vDir = normalize(position);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`
+
+const GOLDEN_SKY_FRAG = /* glsl */ `
+uniform vec3 uSunDir;
+uniform vec3 uTop;
+uniform vec3 uMid;
+uniform vec3 uHorizon;
+uniform vec3 uSunColor;
+varying vec3 vDir;
+void main() {
+  vec3 d = normalize(vDir);
+  float h = clamp(d.y, -1.0, 1.0);
+  vec3 col = mix(uHorizon, uMid, smoothstep(-0.06, 0.2, h));
+  col = mix(col, uTop, smoothstep(0.16, 0.74, h));
+  vec3 sd = normalize(uSunDir);
+  float s = max(dot(d, sd), 0.0);
+  col += uSunColor * pow(s, 14.0) * 0.42;
+  col += uSunColor * pow(s, 160.0) * 1.35;
+  float haze = exp(-pow((h - 0.045) / 0.13, 2.0));
+  col = mix(col, uHorizon, haze * 0.32);
+  gl_FragColor = vec4(col, 1.0);
+}
+`
+
+const LAKE_MODELS = {
+  boathouse: '/models/lake/lake-boathouse.glb',
+  gazebo: '/models/lake/lake-gazebo.glb',
+  canoe: '/models/lake/lake-canoe.glb',
+  launch: '/models/lake/lake-launch.glb'
+}
+
+const OVERVIEW_CAM = [0, 30, 78]
+const OVERVIEW_TARGET = [0, 3.2, -3.5]
+const SUN_DIR = new THREE.Vector3(0.34, 0.17, -0.92).normalize()
+
+function makeSoftDiscCanvas(size, stops) {
+  const c = document.createElement('canvas')
+  c.width = c.height = size
+  const ctx = c.getContext('2d')
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2)
+  for (const [offset, color] of stops) g.addColorStop(offset, color)
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, size, size)
+  return c
 }
 
 // ---------- canvas textures ----------
@@ -622,6 +681,22 @@ function makeSeededRand(seed) {
 
 export function useScene(containerRef) {
   let scene, camera, renderer, controls, animationId, stopCameraMove
+  let composer, bloomPass, skyMat, fireflyMat = null
+  let focusController = null
+  let startFocusRef = null
+  let pendingFocus = null
+  let disposed = false
+  let updateCameraFocusRef = null
+  let focusCleanup = null
+  let boathouse = null
+  let gazebo = null
+  let canoe = null
+  let launch = null
+  let pierInfo = null
+  let boathouseLight = null
+  let gazeboLight = null
+  const launchSmoke = []
+  const launchWake = []
   const texAssets = []
   let cloudGroups = []
   let lakeMaterial
@@ -714,48 +789,65 @@ export function useScene(containerRef) {
   const noise = new SimpleNoise(Math.random() * 1000 | 0)
 
   const autoRotate = ref(true)
+  const focusKey = ref('overview')
 
   function toggleAutoRotate() {
     autoRotate.value = !autoRotate.value
-    if (controls) controls.autoRotate = autoRotate.value
+  }
+
+  function focusOn(key) {
+    focusController?.(key)
   }
 
   function init() {
     const container = containerRef.value
     if (!container) return
+    disposed = false
 
-    // -- Scene --
+    // -- Scene (golden hour) --
     scene = new THREE.Scene()
-    scene.background = new THREE.Color(0x87ceeb)
-    scene.fog = new THREE.FogExp2(0x87ceeb, 0.004)
+    scene.background = new THREE.Color(0xd6a173)
+    scene.fog = new THREE.FogExp2(0xd6a983, 0.0025)
 
     // -- Camera --
-    camera = new THREE.PerspectiveCamera(60, container.clientWidth / container.clientHeight, 0.1, 1000)
-    camera.position.set(0, 40, 80)
+    const aspect0 = container.clientWidth / container.clientHeight
+    camera = new THREE.PerspectiveCamera(aspect0 < 1 ? 68 : 60, aspect0, 0.1, 1000)
+    camera.position.fromArray(OVERVIEW_CAM)
 
     // -- Renderer --
+    const dpr = Math.min(window.devicePixelRatio, 2)
     renderer = new THREE.WebGLRenderer({ antialias: true })
     renderer.setSize(container.clientWidth, container.clientHeight)
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    renderer.setPixelRatio(dpr)
     renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.shadowMap.type = THREE.PCFShadowMap
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.1
+    renderer.toneMappingExposure = 1.04
     container.appendChild(renderer.domElement)
+
+    // -- Post-processing: soft golden bloom --
+    composer = new EffectComposer(renderer)
+    composer.setPixelRatio(dpr)
+    composer.setSize(container.clientWidth, container.clientHeight)
+    composer.addPass(new RenderPass(scene, camera))
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(container.clientWidth, container.clientHeight), 0.28, 0.5, 0.87)
+    composer.addPass(bloomPass)
+    composer.addPass(new OutputPass())
 
     // -- Controls --
     controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
     controls.dampingFactor = 0.05
     controls.autoRotate = true
-    controls.autoRotateSpeed = 0.3
-    controls.maxPolarAngle = Math.PI / 2.1
-    controls.minDistance = 20
+    controls.autoRotateSpeed = 0.2
+    controls.maxPolarAngle = Math.PI / 2.06
+    controls.minDistance = 8
     controls.maxDistance = 200
-    controls.target.set(0, 5, 0)
+    controls.target.fromArray(OVERVIEW_TARGET)
     stopCameraMove = useCameraMove(camera, controls, 25)
 
-    // -- Lighting --
+    // -- Sky + lighting --
+    createGoldenSky()
     setupLights()
 
     // -- Scene elements --
@@ -773,11 +865,15 @@ export function useScene(containerRef) {
     createPier()
     createBoat()
     createReeds()
+    createLilies()
+    createFireflies()
     createDeerHerd()
     createSquirrels()
     createBirds()
     createButterflies()
     createLeaves()
+    loadLakeAssets()
+    setupCameraFocus()
 
     // -- Resize handler --
     window.addEventListener('resize', onResize)
@@ -786,33 +882,79 @@ export function useScene(containerRef) {
     animate()
   }
 
+  function createGoldenSky() {
+    skyMat = new THREE.ShaderMaterial({
+      vertexShader: GOLDEN_SKY_VERT,
+      fragmentShader: GOLDEN_SKY_FRAG,
+      uniforms: {
+        uSunDir: { value: SUN_DIR },
+        uTop: { value: new THREE.Color().setRGB(0.03, 0.075, 0.21) },
+        uMid: { value: new THREE.Color().setRGB(0.17, 0.22, 0.44) },
+        uHorizon: { value: new THREE.Color().setRGB(1.05, 0.52, 0.26) },
+        uSunColor: { value: new THREE.Color().setRGB(4.6, 2.2, 0.85) }
+      },
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false
+    })
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(460, 40, 24), skyMat)
+    dome.renderOrder = -10
+    dome.frustumCulled = false
+    scene.add(dome)
+
+    const glowCanvas = makeSoftDiscCanvas(128, [
+      [0, 'rgba(255,250,235,1)'],
+      [0.18, 'rgba(255,224,160,0.9)'],
+      [0.45, 'rgba(255,155,82,0.35)'],
+      [1, 'rgba(255,120,50,0)']
+    ])
+    const glowTex = new THREE.CanvasTexture(glowCanvas)
+    glowTex.colorSpace = THREE.SRGBColorSpace
+    glowTex.anisotropy = 4
+    texAssets.push(glowTex)
+    const sunPos = SUN_DIR.clone().multiplyScalar(420)
+    const sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTex, color: new THREE.Color().setRGB(1.9, 1.15, 0.58),
+      transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+    }))
+    sunGlow.position.copy(sunPos)
+    sunGlow.scale.setScalar(84)
+    sunGlow.renderOrder = 2
+    const sunCore = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTex, color: new THREE.Color().setRGB(4.2, 2.7, 1.45),
+      transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+    }))
+    sunCore.position.copy(sunPos)
+    sunCore.scale.setScalar(26)
+    sunCore.renderOrder = 3
+    scene.add(sunGlow, sunCore)
+  }
+
   function setupLights() {
-    // Hemisphere (sky/ground)
-    const hemi = new THREE.HemisphereLight(0x87ceeb, 0x3a5f0b, 0.6)
-    scene.add(hemi)
+    scene.add(new THREE.HemisphereLight(0x9ab7e2, 0x5b4a36, 0.7))
+    scene.add(new THREE.AmbientLight(0x3c3442, 0.32))
 
-    // Ambient
-    const ambient = new THREE.AmbientLight(0x404040, 0.4)
-    scene.add(ambient)
-
-    // Sun (directional)
-    const sun = new THREE.DirectionalLight(0xfff4e0, 1.8)
-    sun.position.set(50, 80, 30)
+    const sun = new THREE.DirectionalLight(0xffb06a, 2.55)
+    sun.position.copy(SUN_DIR).multiplyScalar(140)
     sun.castShadow = true
     sun.shadow.mapSize.set(2048, 2048)
-    sun.shadow.camera.left = -80
-    sun.shadow.camera.right = 80
-    sun.shadow.camera.top = 80
-    sun.shadow.camera.bottom = -80
+    sun.shadow.camera.left = -85
+    sun.shadow.camera.right = 85
+    sun.shadow.camera.top = 85
+    sun.shadow.camera.bottom = -85
     sun.shadow.camera.near = 1
-    sun.shadow.camera.far = 200
-    sun.shadow.bias = -0.001
+    sun.shadow.camera.far = 320
+    sun.shadow.bias = -0.0006
+    sun.shadow.normalBias = 0.03
     scene.add(sun)
 
-    // Subtle warm fill
-    const fill = new THREE.DirectionalLight(0xffd4a6, 0.3)
-    fill.position.set(-30, 20, -40)
+    // cool sky fill from the camera side keeps the detailed assets readable
+    const fill = new THREE.DirectionalLight(0x7e9bd6, 0.52)
+    fill.position.set(35, 45, 80)
     scene.add(fill)
+    const bounce = new THREE.DirectionalLight(0xffb988, 0.26)
+    bounce.position.set(-40, 16, 55)
+    scene.add(bounce)
   }
 
   // Terrain model:
@@ -939,7 +1081,7 @@ export function useScene(containerRef) {
       clipBias: 0.003,
       textureWidth: 1024,
       textureHeight: 1024,
-      color: 0x8fa8b8,
+      color: 0xb9ad9e,
     })
     mirror.rotation.x = -Math.PI / 2
     mirror.position.y = WATER_Y - 0.45
@@ -952,9 +1094,9 @@ export function useScene(containerRef) {
     lakeMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
-        uColor1: { value: new THREE.Color(0x1a5276) },
-        uColor2: { value: new THREE.Color(0x2e86c1) },
-        uOpacity: { value: 0.34 },
+        uColor1: { value: new THREE.Color(0x103646) },
+        uColor2: { value: new THREE.Color(0x2d6f78) },
+        uOpacity: { value: 0.27 },
       },
       vertexShader: /* glsl */ `
         uniform float uTime;
@@ -1680,6 +1822,7 @@ export function useScene(containerRef) {
 
     if (!best) {
       pierTip = null
+      pierInfo = null
       return
     }
 
@@ -1752,6 +1895,12 @@ export function useScene(containerRef) {
     scene.add(pier)
 
     pierTip = { x: ca * (shoreD + 0.6 - 6.4), z: sa * (shoreD + 0.6 - 6.4) }
+    pierInfo = {
+      ca, sa, shoreD,
+      shoreX: ca * (shoreD + 0.6), shoreZ: sa * (shoreD + 0.6),
+      tipX: pierTip.x, tipZ: pierTip.z,
+      dirX: -ca, dirZ: -sa
+    }
   }
 
   function createBoat() {
@@ -2920,13 +3069,609 @@ export function useScene(containerRef) {
     leafMesh.instanceMatrix.needsUpdate = true
   }
 
+  // ---------- lake detail pass: lilies, fireflies, Blender hero assets, camera presets ----------
+
+  function shoreRadiusAt(a) {
+    const ca = Math.cos(a)
+    const sa = Math.sin(a)
+    for (let d = 46; d >= 10; d -= 0.5) {
+      if (getHeight(ca * d, sa * d) < -0.3) return { d, ca, sa }
+    }
+    return null
+  }
+
+  function createLilies() {
+    const padGeo = new THREE.CircleGeometry(0.58, 12, 0.4, Math.PI * 1.82)
+    padGeo.rotateX(-Math.PI / 2)
+    const padMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.72, metalness: 0.0, side: THREE.DoubleSide
+    })
+    const padCount = 116
+    const pads = new THREE.InstancedMesh(padGeo, padMat, padCount)
+    const dummy = new THREE.Object3D()
+    const padColors = [0x3f7f46, 0x568f48, 0x2f6b3e, 0x6b9a50, 0x4c8a56]
+    const spots = []
+    let placed = 0
+    let attempts = 0
+    while (placed < padCount && attempts < 5200) {
+      attempts++
+      const a = Math.random() * Math.PI * 2
+      const r = 13.5 + Math.pow(Math.random(), 0.8) * 20.5
+      const x = Math.cos(a) * r
+      const z = Math.sin(a) * r
+      if (getHeight(x, z) > -1.5) continue
+      // keep the launch boat's central cruising ellipse clear
+      if ((x * x) / (14.4 * 14.4) + (z * z) / (10.6 * 10.6) < 1.0) continue
+      // group into a few loose coves instead of an even ring
+      const cove = Math.sin(x * 0.17 + 1.3) + Math.cos(z * 0.19 - 0.4)
+      if (cove < 0.15 && Math.random() < 0.72) continue
+      const s = 0.55 + Math.random() * 0.9
+      dummy.position.set(x, WATER_Y + 0.045 + (Math.random() - 0.5) * 0.015, z)
+      dummy.rotation.set(0, Math.random() * Math.PI * 2, 0)
+      dummy.scale.set(s * (0.85 + Math.random() * 0.3), 1, s)
+      dummy.updateMatrix()
+      pads.setMatrixAt(placed, dummy.matrix)
+      pads.setColorAt(placed, new THREE.Color(padColors[placed % padColors.length]).multiplyScalar(0.78 + Math.random() * 0.42))
+      spots.push({ x, z, y: WATER_Y + 0.075, s })
+      placed++
+    }
+    pads.count = placed
+    pads.instanceMatrix.needsUpdate = true
+    if (pads.instanceColor) pads.instanceColor.needsUpdate = true
+    pads.receiveShadow = true
+    scene.add(pads)
+
+    // water-lily blossoms (lotus-like ring of petals + golden heart)
+    const petalParts = []
+    for (let i = 0; i < 7; i++) {
+      const a = (i / 7) * Math.PI * 2
+      const petal = new THREE.ConeGeometry(0.15, 0.34, 5)
+      petal.scale(0.72, 1, 1.35)
+      petal.rotateX(0.62)
+      petal.rotateY(a)
+      petal.translate(Math.cos(a) * 0.17, 0.15, Math.sin(a) * 0.17)
+      petalParts.push(petal)
+    }
+    const petalGeo = BufferGeometryUtils.mergeGeometries(petalParts, false)
+    const petalMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, roughness: 0.58, emissive: 0xffa0bd, emissiveIntensity: 0.12
+    })
+    const blossomCount = 34
+    const blossoms = new THREE.InstancedMesh(petalGeo, petalMat, blossomCount)
+    const hearts = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(0.075, 8, 6),
+      new THREE.MeshStandardMaterial({ color: 0xffd24a, emissive: 0xffb52a, emissiveIntensity: 1.0, roughness: 0.5 }),
+      blossomCount
+    )
+    const flowerTints = [0xf6ebff, 0xffa8c6, 0xffd9e5, 0xff9bbf]
+    let bplaced = 0
+    for (let i = 0; i < spots.length && bplaced < blossomCount; i++) {
+      const sp = spots[(i * 3 + 1) % spots.length]
+      if (!sp) continue
+      dummy.position.set(sp.x + 0.12, sp.y + 0.025, sp.z - 0.08)
+      dummy.rotation.set(0, Math.random() * Math.PI * 2, 0)
+      dummy.scale.setScalar(0.68 + Math.random() * 0.5)
+      dummy.updateMatrix()
+      blossoms.setMatrixAt(bplaced, dummy.matrix)
+      hearts.setMatrixAt(bplaced, dummy.matrix)
+      blossoms.setColorAt(bplaced, new THREE.Color(flowerTints[bplaced % flowerTints.length]))
+      bplaced++
+    }
+    blossoms.count = bplaced
+    hearts.count = bplaced
+    blossoms.instanceMatrix.needsUpdate = true
+    hearts.instanceMatrix.needsUpdate = true
+    if (blossoms.instanceColor) blossoms.instanceColor.needsUpdate = true
+    scene.add(blossoms, hearts)
+  }
+
+  function createFireflies() {
+    const count = 112
+    const pos = new Float32Array(count * 3)
+    const phase = new Float32Array(count)
+    const sizes = new Float32Array(count)
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2
+      const r = 11 + Math.random() * 36
+      const x = Math.cos(a) * r
+      const z = Math.sin(a) * r
+      const h = getHeight(x, z)
+      pos[i * 3] = x
+      pos[i * 3 + 1] = Math.max(WATER_Y + 0.8, h + 0.6 + Math.random() * 4.2)
+      pos[i * 3 + 2] = z
+      phase[i] = Math.random() * 10
+      sizes[i] = 1.2 + Math.random() * 2.2
+    }
+    const geo = new THREE.BufferGeometry()
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1))
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1))
+    fireflyMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) }
+      },
+      vertexShader: /* glsl */ `
+        attribute float aPhase;
+        attribute float aSize;
+        uniform float uTime;
+        uniform float uPixelRatio;
+        varying float vGlow;
+        void main() {
+          vec3 p = position;
+          float t = uTime * 0.35 + aPhase;
+          p.x += sin(t * 1.3 + aPhase) * 1.9;
+          p.y += sin(t * 2.1 + aPhase * 0.7) * 0.55;
+          p.z += cos(t * 1.1 + aPhase * 1.7) * 1.7;
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * mv;
+          float blink = pow(max(0.0, sin(uTime * (1.3 + fract(aPhase) * 1.1) + aPhase * 5.0)), 3.0);
+          vGlow = 0.18 + 0.82 * blink;
+          gl_PointSize = clamp(aSize * (0.7 + vGlow * 1.4) * uPixelRatio * (78.0 / max(1.0, -mv.z)), 1.0 * uPixelRatio, 8.4 * uPixelRatio);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying float vGlow;
+        void main() {
+          vec2 p = gl_PointCoord - 0.5;
+          float d = length(p);
+          if (d > 0.5) discard;
+          float core = smoothstep(0.5, 0.03, d);
+          vec3 col = mix(vec3(1.7, 0.92, 0.3), vec3(2.3, 1.75, 0.65), core);
+          gl_FragColor = vec4(col * core * vGlow * 1.12, 1.0);
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+    const pts = new THREE.Points(geo, fireflyMat)
+    pts.frustumCulled = false
+    scene.add(pts)
+  }
+
+  function loadLakeAssets() {
+    const loader = new GLTFLoader()
+    const load = (url) => loader.loadAsync(url)
+
+    // ---- timber boathouse / cabin on the north-east shore ----
+    load(LAKE_MODELS.boathouse).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const angle = -0.6
+      const sh = shoreRadiusAt(angle)
+      const shoreD = sh ? sh.d : 34
+      const r = shoreD - 4.0
+      const x = Math.cos(angle) * r
+      const z = Math.sin(angle) * r
+      const yaw = Math.atan2(-Math.cos(angle), -Math.sin(angle))
+      group.position.set(x, WATER_Y, z)
+      group.rotation.y = yaw
+      scene.add(group)
+      boathouse = { group, x, z, yaw, angle, smoke: [] }
+
+      boathouseLight = new THREE.PointLight(0xffc27d, 34, 26, 2)
+      const lightOffset = new THREE.Vector3(0, 2.8, 6.4).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw)
+      boathouseLight.position.set(x + lightOffset.x, WATER_Y + 2.8, z + lightOffset.z)
+      scene.add(boathouseLight)
+
+      const smokeCanvas = makeSoftDiscCanvas(64, [
+        [0, 'rgba(228,224,216,0.62)'], [0.55, 'rgba(190,188,182,0.28)'], [1, 'rgba(170,168,164,0)']
+      ])
+      const smokeTex = new THREE.CanvasTexture(smokeCanvas)
+      smokeTex.colorSpace = THREE.SRGBColorSpace
+      texAssets.push(smokeTex)
+      const pipeLocal = new THREE.Vector3(1.75, 9.5, -2.85)
+      for (let i = 0; i < 6; i++) {
+        const mat = new THREE.SpriteMaterial({
+          map: smokeTex, color: 0xdccfbc, transparent: true, opacity: 0.2, depthWrite: false
+        })
+        const sp = new THREE.Sprite(mat)
+        sp.position.copy(pipeLocal)
+        group.add(sp)
+        boathouse.smoke.push({ sprite: sp, base: pipeLocal.clone(), phase: i / 6 })
+      }
+      if (pendingFocus === 'boathouse') {
+        pendingFocus = null
+        startFocusRef?.('boathouse')
+      }
+    }).catch((err) => {
+      console.warn('[landscape] boathouse GLB failed to load', err)
+      if (pendingFocus === 'boathouse') {
+        pendingFocus = null
+        startFocusRef?.('lake')
+      }
+    })
+
+    // ---- octagonal viewing gazebo on the north-west bank ----
+    load(LAKE_MODELS.gazebo).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const angle = -2.2
+      const sh = shoreRadiusAt(angle)
+      let r = (sh ? sh.d : 34) + 4.0
+      let x = Math.cos(angle) * r
+      let z = Math.sin(angle) * r
+      let h = getHeight(x, z)
+      for (let t = 0; t < 12 && (h < 0.4 || h > 12); t++) {
+        r += 1.1
+        x = Math.cos(angle) * r
+        z = Math.sin(angle) * r
+        h = getHeight(x, z)
+      }
+      const yaw = Math.atan2(-Math.cos(angle), -Math.sin(angle))
+      const sc = 1.15
+      group.position.set(x, Math.max(h, 0.3) - 0.05, z)
+      group.rotation.y = yaw
+      group.scale.setScalar(sc)
+      scene.add(group)
+      gazebo = { group, x, z, y: group.position.y, yaw, scale: sc }
+
+      gazeboLight = new THREE.PointLight(0xffc485, 22, 18, 2)
+      gazeboLight.position.set(x, group.position.y + 2.2 * sc, z)
+      scene.add(gazeboLight)
+      if (pendingFocus === 'gazebo') {
+        pendingFocus = null
+        startFocusRef?.('gazebo')
+      }
+    }).catch((err) => {
+      console.warn('[landscape] gazebo GLB failed to load', err)
+      if (pendingFocus === 'gazebo') {
+        pendingFocus = null
+        startFocusRef?.('lake')
+      }
+    })
+
+    // ---- cedar canoe tied beside the pier ----
+    load(LAKE_MODELS.canoe).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      const info = pierInfo
+      let x = 7.5
+      let z = -7.5
+      let yaw = 0.5
+      if (info) {
+        const sideX = info.dirZ
+        const sideZ = -info.dirX
+        x = info.tipX - info.dirX * 2.3 + sideX * 1.7
+        z = info.tipZ - info.dirZ * 2.3 + sideZ * 1.7
+        yaw = Math.atan2(info.dirX, info.dirZ)
+      }
+      group.position.set(x, WATER_Y + 0.02, z)
+      group.rotation.y = yaw
+      scene.add(group)
+      canoe = { group, baseX: x, baseY: WATER_Y + 0.02, baseZ: z, baseYaw: yaw, phase: 0.8 }
+    }).catch((err) => console.warn('[landscape] canoe GLB failed to load', err))
+
+    // ---- classic steam launch cruising the lake ----
+    load(LAKE_MODELS.launch).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = false } })
+      const sc = 1.16
+      group.scale.setScalar(sc)
+      scene.add(group)
+      launch = {
+        group, cx: 0.5, cz: -0.8, rx: 13.0, rz: 9.2, angle: 0.8, speed: 0.06,
+        baseY: WATER_Y + 0.03, scale: sc
+      }
+      const smokeCanvas = makeSoftDiscCanvas(64, [
+        [0, 'rgba(226,222,214,0.58)'], [0.55, 'rgba(182,178,170,0.26)'], [1, 'rgba(160,158,154,0)']
+      ])
+      const smokeTex = new THREE.CanvasTexture(smokeCanvas)
+      smokeTex.colorSpace = THREE.SRGBColorSpace
+      texAssets.push(smokeTex)
+      for (let i = 0; i < 6; i++) {
+        const mat = new THREE.SpriteMaterial({
+          map: smokeTex, color: 0xdccfbc, transparent: true, opacity: 0.28, depthWrite: false
+        })
+        const sp = new THREE.Sprite(mat)
+        group.add(sp)
+        launchSmoke.push({ sprite: sp, phase: i / 6, base: new THREE.Vector3(0, 4.45 * sc, 2.12 * sc) })
+      }
+      const wakeCanvas = makeSoftDiscCanvas(64, [
+        [0, 'rgba(255,250,240,0.5)'], [0.5, 'rgba(240,245,240,0.2)'], [1, 'rgba(240,245,240,0)']
+      ])
+      const wakeTex = new THREE.CanvasTexture(wakeCanvas)
+      wakeTex.colorSpace = THREE.SRGBColorSpace
+      texAssets.push(wakeTex)
+      for (let i = 0; i < 5; i++) {
+        const mat = new THREE.SpriteMaterial({
+          map: wakeTex, color: 0xfff2df, transparent: true, opacity: 0.24, depthWrite: false
+        })
+        const sp = new THREE.Sprite(mat)
+        group.add(sp)
+        launchWake.push({ sprite: sp, phase: i / 5, base: new THREE.Vector3(0, 0.045, -3.35 * sc) })
+      }
+      updateLaunch(0, performance.now() / 1000)
+      if (pendingFocus === 'launch') {
+        pendingFocus = null
+        startFocusRef?.('launch')
+      }
+    }).catch((err) => {
+      console.warn('[landscape] launch GLB failed to load', err)
+      if (pendingFocus === 'launch') {
+        pendingFocus = null
+        startFocusRef?.('lake')
+      }
+    })
+  }
+
+  function updateLaunch(delta, elapsed) {
+    if (!launch) return
+    const l = launch
+    l.angle += l.speed * delta
+    const a = l.angle
+    const x = l.cx + Math.cos(a) * l.rx
+    const z = l.cz + Math.sin(a) * l.rz
+    const tx = -Math.sin(a) * l.rx
+    const tz = Math.cos(a) * l.rz
+    l.group.position.set(x, l.baseY + Math.sin(elapsed * 1.25) * 0.045, z)
+    l.group.lookAt(x + tx, l.group.position.y, z + tz)
+    l.group.rotateZ(Math.sin(elapsed * 0.7) * 0.022 + 0.028)
+    l.group.rotateX(Math.sin(elapsed * 1.1) * 0.012)
+    for (const s of launchSmoke) {
+      const f = (elapsed * 0.2 + s.phase) % 1
+      s.sprite.position.set(
+        s.base.x + Math.sin(elapsed * 0.8 + f * 6 + s.phase * 9) * 0.28,
+        s.base.y + f * 3.5,
+        s.base.z - f * 2.5 + Math.cos(elapsed * 0.6 + f * 4) * 0.2
+      )
+      const sc = 0.62 + f * 2.5
+      s.sprite.scale.set(sc, sc, 1)
+      s.sprite.material.opacity = 0.3 * Math.sin(Math.PI * f)
+    }
+    for (const w of launchWake) {
+      const f = (elapsed * 0.34 + w.phase) % 1
+      w.sprite.position.set(Math.sin(f * 9 + w.phase * 5) * 0.45, w.base.y, w.base.z - f * 3.4)
+      const sc = 0.75 + f * 2.6
+      w.sprite.scale.set(sc * 0.8, sc * 0.5, 1)
+      w.sprite.material.opacity = 0.22 * Math.min(1, f * 6) * (1 - f)
+    }
+  }
+
+  function updateLakeLife(delta, elapsed) {
+    if (fireflyMat) fireflyMat.uniforms.uTime.value = elapsed
+    if (launch) updateLaunch(delta, elapsed)
+    if (canoe) {
+      const c = canoe
+      c.group.position.y = c.baseY + Math.sin(elapsed * 0.95 + c.phase) * 0.035
+      c.group.rotation.y = c.baseYaw + Math.sin(elapsed * 0.22 + c.phase) * 0.025
+      c.group.rotation.x = Math.sin(elapsed * 0.72 + c.phase) * 0.028
+      c.group.rotation.z = Math.sin(elapsed * 0.84 + c.phase * 1.3) * 0.04
+    }
+    if (boathouse) {
+      for (const s of boathouse.smoke) {
+        const f = (elapsed * 0.16 + s.phase) % 1
+        s.sprite.position.set(
+          s.base.x + f * 1.25 + Math.sin(elapsed * 0.55 + f * 7 + s.phase * 8) * 0.24,
+          s.base.y + f * 3.7,
+          s.base.z + 0.35 * f + Math.cos(elapsed * 0.45 + f * 5 + s.phase * 9) * 0.18
+        )
+        const sc = 0.65 + f * 2.8
+        s.sprite.scale.set(sc, sc, 1)
+        s.sprite.material.opacity = 0.25 * Math.sin(Math.PI * f)
+      }
+    }
+    if (boathouseLight) boathouseLight.intensity = 31 + Math.sin(elapsed * 6.7) * 2.2 + Math.sin(elapsed * 13.1) * 1.1
+    if (gazeboLight) gazeboLight.intensity = 20 + Math.sin(elapsed * 5.3 + 1.4) * 1.8 + Math.sin(elapsed * 11.7) * 0.8
+  }
+
+  function setupCameraFocus() {
+    const VIEW_DEFS = {
+      overview: { following: null },
+      lake: { following: null },
+      pier: { following: null },
+      boathouse: { following: null },
+      gazebo: { following: null },
+      launch: { following: 'launch' }
+    }
+    const camAnim = {
+      tween: null, followKey: null,
+      prevAnchor: new THREE.Vector3(), prevQuat: new THREE.Quaternion()
+    }
+    const _viewPos = new THREE.Vector3()
+    const _viewTgt = new THREE.Vector3()
+    const _viewAnchor = new THREE.Vector3()
+    const _viewQuat = new THREE.Quaternion()
+    const _viewCurQuat = new THREE.Quaternion()
+    const _viewInvQuat = new THREE.Quaternion()
+    const _viewDq = new THREE.Quaternion()
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+
+    function setLakeFallback(outPos, outTarget) {
+      outTarget.set(1.2, 0.8, -11)
+      outPos.set(4.2, 8.4, 22.5)
+    }
+
+    function getViewPose(key, outPos, outTarget) {
+      const aspect = camera.aspect
+      if (key === 'overview') {
+        outTarget.fromArray(OVERVIEW_TARGET)
+        outPos.fromArray(OVERVIEW_CAM)
+        if (aspect < 1) {
+          const pull = Math.min(1.55, 1 / Math.max(0.64, Math.sqrt(aspect)))
+          outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
+        }
+        return
+      }
+      if (key === 'lake') {
+        setLakeFallback(outPos, outTarget)
+        if (aspect < 1) {
+          // stay inside the tree-free lake bowl and tilt toward the far shore instead of pulling into shore trees
+          outTarget.set(1.0, 1.5, -12)
+          outPos.set(1.2, 14.5, 21.5)
+        }
+        return
+      }
+      if (key === 'pier' && pierInfo) {
+        const i = pierInfo
+        const perpX = i.dirZ
+        const perpZ = -i.dirX
+        // view from over the lake back toward the pier, canoe and shoreline
+        outTarget.set(i.shoreX + i.dirX * 2.4, 0.15, i.shoreZ + i.dirZ * 2.4)
+        outPos.set(
+          i.tipX + i.dirX * 6.8 + perpX * 4.2,
+          4.4,
+          i.tipZ + i.dirZ * 6.8 + perpZ * 4.2
+        )
+        if (aspect < 1) {
+          outPos.set(
+            i.tipX + i.dirX * 9.4 + perpX * 5.0,
+            6.4,
+            i.tipZ + i.dirZ * 9.4 + perpZ * 5.0
+          )
+          outTarget.set(i.tipX + i.dirX * 0.8, -0.1, i.tipZ + i.dirZ * 0.8)
+        }
+        return
+      }
+      if (key === 'boathouse' && boathouse) {
+        boathouse.group.getWorldQuaternion(_viewQuat)
+        outTarget.copy(boathouse.group.position).add(new THREE.Vector3(0, 4.0, 0.6).applyQuaternion(_viewQuat))
+        outPos.copy(boathouse.group.position).add(new THREE.Vector3(7.4, 6.4, 15.6).applyQuaternion(_viewQuat))
+        return
+      }
+      if (key === 'gazebo' && gazebo) {
+        gazebo.group.getWorldQuaternion(_viewQuat)
+        outTarget.copy(gazebo.group.position).add(new THREE.Vector3(0, 2.7, 0).applyQuaternion(_viewQuat))
+        outPos.copy(gazebo.group.position).add(new THREE.Vector3(7.4, 5.4, 11.8).applyQuaternion(_viewQuat))
+        return
+      }
+      if (key === 'launch' && launch) {
+        launch.group.getWorldQuaternion(_viewQuat)
+        const lift = camera.aspect < 1 ? 1.15 : 1
+        outTarget.copy(launch.group.position).add(new THREE.Vector3(0, 1.9, 0.7).applyQuaternion(_viewQuat))
+        outPos.copy(launch.group.position).add(new THREE.Vector3(3.0 * lift, 7.4 * lift, -11.0 * lift).applyQuaternion(_viewQuat))
+        return
+      }
+      // fallbacks while a GLB is still loading or unavailable
+      setLakeFallback(outPos, outTarget)
+    }
+
+    function getFollowAnchor(key, out) {
+      if (key === 'launch' && launch) {
+        return out.set(launch.group.position.x, WATER_Y + 1.4, launch.group.position.z)
+      }
+      getViewPose(key, _viewPos, out)
+      return out
+    }
+
+    function getFollowOrientation(key, out) {
+      if (key === 'launch' && launch) return out.copy(launch.group.quaternion)
+      return out.identity()
+    }
+
+    function updateCameraFocus(delta) {
+      controls.autoRotate = autoRotate.value && !camAnim.tween
+      if (camAnim.tween) {
+        const tw = camAnim.tween
+        tw.t = Math.min(1, tw.t + delta / tw.dur)
+        getViewPose(tw.key, _viewPos, _viewTgt)
+        const k = easeInOutCubic(tw.t)
+        camera.position.lerpVectors(tw.fromPos, _viewPos, k)
+        controls.target.lerpVectors(tw.fromTgt, _viewTgt, k)
+        if (tw.t >= 1) {
+          camAnim.tween = null
+          if (VIEW_DEFS[tw.key].following) {
+            camAnim.followKey = tw.key
+            getFollowAnchor(tw.key, camAnim.prevAnchor)
+            getFollowOrientation(tw.key, camAnim.prevQuat)
+          }
+        }
+        return
+      }
+      if (camAnim.followKey) {
+        const key = camAnim.followKey
+        getFollowAnchor(key, _viewAnchor)
+        getFollowOrientation(key, _viewCurQuat)
+        _viewInvQuat.copy(camAnim.prevQuat).invert()
+        _viewDq.copy(_viewCurQuat).multiply(_viewInvQuat)
+        camera.position.sub(camAnim.prevAnchor).applyQuaternion(_viewDq).add(_viewAnchor)
+        controls.target.sub(camAnim.prevAnchor).applyQuaternion(_viewDq).add(_viewAnchor)
+        camAnim.prevAnchor.copy(_viewAnchor)
+        camAnim.prevQuat.copy(_viewCurQuat)
+      }
+    }
+
+    function startFocus(key) {
+      const def = VIEW_DEFS[key]
+      if (!def || !camera || !controls) return
+      focusKey.value = key
+      autoRotate.value = key === 'overview'
+      camAnim.tween = {
+        key, t: 0, dur: 1.6,
+        fromPos: camera.position.clone(),
+        fromTgt: controls.target.clone()
+      }
+      camAnim.followKey = null
+    }
+    startFocusRef = startFocus
+
+    focusController = (key) => {
+      if (!VIEW_DEFS[key] || !camera || !controls) return
+      if (key === 'pier' && !pierInfo) key = 'lake'
+      const needsAsset = (key === 'boathouse' && !boathouse) ||
+        (key === 'gazebo' && !gazebo) ||
+        (key === 'launch' && !launch)
+      if (needsAsset) {
+        pendingFocus = key
+        focusKey.value = key
+        autoRotate.value = false
+        return
+      }
+      pendingFocus = null
+      startFocus(key)
+    }
+
+    const cancelFocusTween = () => {
+      pendingFocus = null
+      if (!camAnim.tween) return
+      const key = camAnim.tween.key
+      camAnim.tween = null
+      if (VIEW_DEFS[key].following) {
+        camAnim.followKey = key
+        getFollowAnchor(key, camAnim.prevAnchor)
+        getFollowOrientation(key, camAnim.prevQuat)
+      }
+    }
+    const onFocusPointer = () => cancelFocusTween()
+    const onFocusWheel = () => cancelFocusTween()
+    const onFocusKeyDown = (e) => {
+      if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) return
+      if (camAnim.tween || camAnim.followKey || pendingFocus) {
+        pendingFocus = null
+        camAnim.tween = null
+        camAnim.followKey = null
+        if (focusKey.value !== 'overview' && focusKey.value !== 'free') focusKey.value = 'free'
+      }
+    }
+    renderer.domElement.addEventListener('pointerdown', onFocusPointer)
+    renderer.domElement.addEventListener('wheel', onFocusWheel, { passive: true })
+    window.addEventListener('keydown', onFocusKeyDown)
+    updateCameraFocusRef = updateCameraFocus
+    focusCleanup = () => {
+      renderer?.domElement?.removeEventListener('pointerdown', onFocusPointer)
+      renderer?.domElement?.removeEventListener('wheel', onFocusWheel)
+      window.removeEventListener('keydown', onFocusKeyDown)
+    }
+  }
+
   function onResize() {
     if (!containerRef.value || !camera || !renderer) return
     const w = containerRef.value.clientWidth
     const h = containerRef.value.clientHeight
+    const curDpr = Math.min(window.devicePixelRatio, 2)
     camera.aspect = w / h
+    camera.fov = camera.aspect < 1 ? 68 : 60
     camera.updateProjectionMatrix()
+    renderer.setPixelRatio(curDpr)
     renderer.setSize(w, h)
+    composer?.setPixelRatio(curDpr)
+    composer?.setSize(w, h)
+    if (fireflyMat) fireflyMat.uniforms.uPixelRatio.value = curDpr
   }
 
   let prevTime = 0
@@ -2978,13 +3723,33 @@ export function useScene(containerRef) {
     // Falling leaves
     updateLeaves(delta, elapsed, wind)
 
+    // Golden-hour detail pass: launch, canoe, smoke, fireflies, jump-cut avoidance
+    updateLakeLife(delta, elapsed)
+    updateCameraFocusRef?.(delta)
+
     controls.update()
-    renderer.render(scene, camera)
+    composer.render()
   }
 
   function dispose() {
+    disposed = true
     if (animationId) cancelAnimationFrame(animationId)
     window.removeEventListener('resize', onResize)
+    focusCleanup?.()
+    focusCleanup = null
+    focusController = null
+    startFocusRef = null
+    updateCameraFocusRef = null
+    pendingFocus = null
+    boathouse = null
+    gazebo = null
+    canoe = null
+    launch = null
+    pierInfo = null
+    boathouseLight = null
+    gazeboLight = null
+    launchSmoke.length = 0
+    launchWake.length = 0
     stopCameraMove?.()
     controls?.dispose()
     lakeReflector?.dispose()
@@ -2993,8 +3758,11 @@ export function useScene(containerRef) {
       if (container && renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement)
       }
-      renderer.dispose()
     }
+    composer?.passes?.slice().forEach(pass => pass.dispose?.())
+    composer?.dispose?.()
+    composer = null
+    bloomPass = null
     // Dispose geometries and materials
     if (scene) {
       scene.traverse(obj => {
@@ -3009,7 +3777,11 @@ export function useScene(containerRef) {
       })
     }
     for (const t of texAssets) t.dispose()
+    texAssets.length = 0
+    fireflyMat = null
+    grassWindShader = null
+    renderer?.dispose()
   }
 
-  return { init, dispose, autoRotate, toggleAutoRotate }
+  return { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey }
 }

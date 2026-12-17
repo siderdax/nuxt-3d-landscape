@@ -7,10 +7,23 @@
         <span class="icon">🔍</span> Scroll to zoom &nbsp;·&nbsp;
         <span class="icon">⌨️</span> WASD move · ←→ rotate · ↑↓ lift
       </p>
-      <button class="rotate-btn" @click="toggleAutoRotate">
-        <span class="icon">{{ autoRotate ? '⏸' : '▶' }}</span>
-        Auto-rotate {{ autoRotate ? 'OFF' : 'ON' }}
-      </button>
+      <div class="control-row">
+        <button class="rotate-btn" @click="toggleAutoRotate">
+          <span class="icon">{{ autoRotate ? '⏸' : '▶' }}</span>
+          Auto-rotate {{ autoRotate ? 'OFF' : 'ON' }}
+        </button>
+      </div>
+      <div class="view-bar">
+        <button
+          v-for="view in VIEWS"
+          :key="view.key"
+          class="view-btn"
+          :class="{ active: focusKey === view.key }"
+          @click="focusOn(view.key)"
+        >
+          {{ view.label }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -19,7 +32,16 @@
 import { useScene } from '../composables/useScene'
 
 const containerRef = ref(null)
-const { init, dispose, autoRotate, toggleAutoRotate } = useScene(containerRef)
+const { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey } = useScene(containerRef)
+
+const VIEWS = [
+  { key: 'overview', label: 'Overview' },
+  { key: 'lake', label: 'Lake' },
+  { key: 'pier', label: 'Pier' },
+  { key: 'boathouse', label: 'Boathouse' },
+  { key: 'gazebo', label: 'Gazebo' },
+  { key: 'launch', label: 'Launch' }
+]
 
 onMounted(() => {
   init()
@@ -46,26 +68,32 @@ onBeforeUnmount(() => {
   padding: 2rem;
   pointer-events: none;
   z-index: 10;
-  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.3), transparent);
+  background: linear-gradient(to bottom, rgba(20, 10, 4, 0.5), transparent);
 }
 
 .title {
   font-size: 2.5rem;
   font-weight: 300;
   color: white;
-  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
   letter-spacing: 0.05em;
 }
 
 .subtitle {
   margin-top: 0.5rem;
   font-size: 0.9rem;
-  color: rgba(255, 255, 255, 0.8);
-  text-shadow: 0 1px 5px rgba(0, 0, 0, 0.3);
+  color: rgba(255, 255, 255, 0.78);
+  text-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
 }
 
 .icon {
   font-size: 1rem;
+}
+
+.control-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 .rotate-btn {
@@ -75,17 +103,69 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 0.4rem;
   padding: 0.4rem 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.28);
   border-radius: 0.5rem;
-  background: rgba(0, 0, 0, 0.3);
-  color: rgba(255, 255, 255, 0.8);
+  background: rgba(20, 10, 4, 0.34);
+  color: rgba(255, 250, 240, 0.86);
   font-size: 0.8rem;
   cursor: pointer;
+  backdrop-filter: blur(6px);
   transition: all 0.2s;
 }
 
 .rotate-btn:hover {
   background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.4);
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.view-bar {
+  margin-top: 0.6rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  max-width: 36rem;
+  pointer-events: auto;
+}
+
+.view-btn {
+  padding: 0.34rem 0.72rem;
+  border: 1px solid rgba(255, 200, 140, 0.3);
+  border-radius: 999px;
+  background: rgba(28, 14, 8, 0.42);
+  color: rgba(255, 242, 224, 0.8);
+  font-size: 0.74rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: color 0.2s, background 0.2s, border-color 0.2s, box-shadow 0.2s;
+}
+
+.view-btn:hover {
+  color: #fff;
+  border-color: rgba(255, 224, 170, 0.6);
+  background: rgba(112, 70, 30, 0.42);
+}
+
+.view-btn.active {
+  color: #2a1404;
+  background: linear-gradient(180deg, #ffe1a8, #ffb565);
+  border-color: rgba(255, 236, 204, 0.92);
+  box-shadow: 0 0 16px rgba(255, 176, 96, 0.35);
+}
+
+@media (max-width: 640px) {
+  .overlay {
+    padding: 1.25rem;
+  }
+
+  .title {
+    font-size: 2rem;
+  }
+
+  .view-btn {
+    padding: 0.32rem 0.62rem;
+    font-size: 0.68rem;
+  }
 }
 </style>
