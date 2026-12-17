@@ -5,7 +5,7 @@
       <h1 class="title">Cyclades Walk</h1>
       <p class="subtitle">
         <span class="icon">🖱</span> Drag to look &nbsp;·&nbsp;
-        <span class="icon">⌨️</span> WASD walk · Shift run · ←→↑↓ look
+        <span class="icon">⌨️</span> WASD run · ←→↑↓ look
       </p>
       <div class="view-bar">
         <button

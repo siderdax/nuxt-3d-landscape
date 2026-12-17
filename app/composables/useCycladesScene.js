@@ -15,8 +15,7 @@ import { createGull, createGullMaterials, createPerchedGull, updateGull, updateP
 const SIDE = 2.7          // half street width
 const EYE = 1.66          // eye height
 const RADIUS = 0.32       // player collision radius
-const WALK_SPEED = 3.4
-const RUN_SPEED = 6.4
+const MOVE_SPEED = 6.4 // always-on run speed (no walk/sprint toggle)
 
 // walkable union of rects [x1, x2, z1, z2] — movement is clamped to this set.
 // rects must OVERLAP their neighbours by > 2*RADIUS or the radius shrink in
@@ -1285,14 +1284,12 @@ export function useCycladesScene(containerRef) {
     // WASD on the ground plane
     const f = (ctrl.keys.has('KeyW') ? 1 : 0) - (ctrl.keys.has('KeyS') ? 1 : 0)
     const s = (ctrl.keys.has('KeyD') ? 1 : 0) - (ctrl.keys.has('KeyA') ? 1 : 0)
-    const run = ctrl.keys.has('ShiftLeft') || ctrl.keys.has('ShiftRight')
-    const speed = run ? RUN_SPEED : WALK_SPEED
     _fw.set(-Math.sin(ctrl.yaw), 0, -Math.cos(ctrl.yaw))
     _rt.set(Math.cos(ctrl.yaw), 0, -Math.sin(ctrl.yaw))
     _tv.set(0, 0, 0)
     if (f || s) {
       _tv.addScaledVector(_fw, f).addScaledVector(_rt, s)
-      if (_tv.lengthSq() > 0) _tv.normalize().multiplyScalar(speed)
+      if (_tv.lengthSq() > 0) _tv.normalize().multiplyScalar(MOVE_SPEED)
     }
     const k = 1 - Math.exp(-10 * dt)
     ctrl.vel.lerp(_tv, k)
@@ -1314,7 +1311,7 @@ export function useCycladesScene(containerRef) {
 
     // subtle head bob tied to actual speed
     const sp = ctrl.vel.length()
-    const targetAmp = sp > 0.25 ? Math.min(sp / RUN_SPEED, 1) * 0.032 : 0
+    const targetAmp = sp > 0.25 ? Math.min(sp / MOVE_SPEED, 1) * 0.032 : 0
     ctrl.bobAmp += (targetAmp - ctrl.bobAmp) * Math.min(1, 8 * dt)
     ctrl.bob += dt * (2.0 + sp * 1.9)
 
