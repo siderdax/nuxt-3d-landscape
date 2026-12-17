@@ -5,6 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
+import { Reflector } from 'three/addons/objects/Reflector.js'
 import { useCameraMove } from './useCameraMove'
 
 const WATER_Y = -1.4
@@ -697,7 +698,9 @@ void main() {
   col += vec3(0.2, 0.85, 0.6) * pow(av, 180.0) * 0.34;
 
   col += vec3(0.018, 0.05, 0.06) * fres * smoothstep(0.55, 1.0, N.y);
-  gl_FragColor = vec4(col, 0.96);
+  // thin overlay at grazing angles so the planar Reflector beneath shows through
+  float alpha = mix(0.76, 0.34, fres);
+  gl_FragColor = vec4(col, alpha);
 }
 `
 
@@ -2238,6 +2241,7 @@ export function useArcticScene(containerRef) {
   const occupiedSpots = []
 
   let waterMat = null
+  let waterReflector = null
   let snowParticleMat = null
   let auroraMats = []
   let auroraGroup = null
@@ -2537,11 +2541,26 @@ export function useArcticScene(containerRef) {
       depthWrite: false
     })
     {
+      // planar mirror just under the wave troughs: reflects the moon, aurora curtains and ice camp
+      const mirror = new Reflector(new THREE.PlaneGeometry(190, 200), {
+        clipBias: 0.003,
+        textureWidth: 1024,
+        textureHeight: 1024,
+        color: 0xaec8e2
+      })
+      mirror.rotation.x = -Math.PI / 2
+      mirror.position.set(0, WATER_Y - 0.34, 24)
+      scene.add(mirror)
+      waterReflector = mirror
+
       const geo = new THREE.PlaneGeometry(190, 200, 58, 70)
       geo.rotateX(-Math.PI / 2)
       const water = new THREE.Mesh(geo, waterMat)
       water.position.set(0, WATER_Y, 24)
+      water.layers.set(1) // ripple overlay only on the main camera, never in the mirror pass
       scene.add(water)
+      camera.layers.enable(1)
+      mirror.getReflectionCamera(camera).layers.set(0)
     }
 
     // ---- pack-ice sheets on both sides of the open lead ----
@@ -4064,6 +4083,8 @@ export function useArcticScene(containerRef) {
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
+    waterReflector?.dispose()
+    waterReflector = null
     scene.traverse((obj) => {
       if (obj.geometry) obj.geometry.dispose()
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
