@@ -1,5 +1,10 @@
 import * as THREE from 'three'
 import { LoftGeometry } from 'three/addons/geometries/LoftGeometry.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { createNoise2D } from 'simplex-noise'
 import { createGull, createGullMaterials, createPerchedGull, updateGull, updatePerchedGull } from '../models/gull'
 
@@ -32,6 +37,27 @@ const WALK_RECTS = [
 // cliff stair descent: north-facing ramp from the cliff top (y=0) to the beach
 const STAIR = { x1: -11.2, x2: -7.4, zTop: -20, zBot: -30.4, yTop: 0, yBot: -7.2 }
 const BEACH_Y = -7.2
+const SEA_Y = -8.0
+
+// golden-hour sun low over the north-west sea
+const CY_SUN_DIR = new THREE.Vector3(-0.52, 0.19, -0.835).normalize()
+const CY_SUN_POS = CY_SUN_DIR.clone().multiplyScalar(340)
+
+const CYCLADES_MODELS = {
+  windmill: '/models/cyclades/cyclades-windmill.glb',
+  caique: '/models/cyclades/cyclades-caique.glb',
+  donkey: '/models/cyclades/cyclades-donkey.glb'
+}
+
+// photo spots (teleport + smooth camera glide; walking still works from any spot)
+const SPOTS = {
+  street: { x: 0, z: 28, yaw: 0, pitch: -0.01 },
+  plaza: { x: -0.8, z: 0.0, yaw: 54, pitch: 0.32 },
+  taverna: { x: 10.5, z: -2.7, yaw: 176, pitch: 0.04 },
+  terrace: { x: 11.4, z: -2.1, yaw: -62, pitch: 0.03 },
+  overlook: { x: 0.4, z: -17.6, yaw: 12, pitch: 0.03 },
+  cove: { x: -12.4, z: -32.7, yaw: 0, pitch: 0.03 }
+}
 
 // ground height at (x, z): cliff top y=0, stairs lerp down along z, beach sits low
 function groundY(x, z) {
@@ -829,16 +855,31 @@ function archWallGeo(w, h, aw, ah, depth) {
 // ---------- scene ----------
 
 export function useCycladesScene(containerRef) {
-  let renderer, scene, camera, frame, disposed = false
+  let renderer, scene, camera, frame, disposed = false, composer, bloomPass
   const texAssets = []
   let swayUniforms = []
   let bells = null
   let gulls = null
   let perchedGull = null
+  let gullMaterials = null
+  let extraPerched = []
   let laundryGroups = null
   let flames = null
   let seaMapRef = null
   let foamMapRef = null
+  let sunPathMats = []
+  let windmill = null
+  let windmillSails = null
+  let caique = null
+  let caiqueLight = null
+  const caiqueSmoke = []
+  let donkey = null
+  let critters = []
+  let beachFire = null
+  const spotKey = ref('street')
+  const spotFade = ref(false)
+  let spotTimers = []
+  let spotOnRef = null
 
   // shared materials, built once in init
   const M = {}
@@ -860,22 +901,31 @@ export function useCycladesScene(containerRef) {
     const width = container.clientWidth
     const height = container.clientHeight
 
+    const dpr = Math.min(window.devicePixelRatio, 2)
     renderer = new THREE.WebGLRenderer({ antialias: true })
     renderer.setSize(width, height)
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    renderer.setPixelRatio(dpr)
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.18
+    renderer.toneMappingExposure = 0.98
     renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.shadowMap.type = THREE.PCFShadowMap
     container.appendChild(renderer.domElement)
 
     scene = new THREE.Scene()
-    scene.background = new THREE.Color(0xcfe4f4)
-    scene.fog = new THREE.Fog(0xe2edf8, 60, 500)
+    scene.background = new THREE.Color(0xf0b184)
+    scene.fog = new THREE.Fog(0xf1b28a, 85, 520)
 
     // first-person camera: YXZ euler (yaw around world up, then pitch)
-    camera = new THREE.PerspectiveCamera(72, width / height, 0.1, 600)
+    camera = new THREE.PerspectiveCamera(72, width / height, 0.1, 700)
     camera.rotation.order = 'YXZ'
+
+    composer = new EffectComposer(renderer)
+    composer.setPixelRatio(dpr)
+    composer.setSize(width, height)
+    composer.addPass(new RenderPass(scene, camera))
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.18, 0.42, 0.92)
+    composer.addPass(bloomPass)
+    composer.addPass(new OutputPass())
 
     // debug: ?pos=x,z,yawDeg overrides the spawn point/facing
     if (typeof window !== 'undefined') {
@@ -885,70 +935,105 @@ export function useCycladesScene(containerRef) {
         if (p.length === 3 && p.every((n) => Number.isFinite(n))) {
           ctrl.pos.set(p[0], groundY(p[0], p[1]), p[1])
           ctrl.yaw = p[2] * Math.PI / 180
+          spotKey.value = 'free'
         }
       }
     }
 
     setupInput(renderer.domElement)
 
-    // ---- lights: bright midday-afternoon sun from the upper east ----
-    scene.add(new THREE.AmbientLight(0xfff6ea, 0.5))
-    scene.add(new THREE.HemisphereLight(0xdcefff, 0xfff8ec, 0.85))
-    const sun = new THREE.DirectionalLight(0xfff3da, 3.0)
-    sun.position.set(30, 44, 16)
+    // ---- lights: golden-hour sun low over the north-west sea ----
+    scene.add(new THREE.AmbientLight(0x5a4b6e, 0.44))
+    scene.add(new THREE.HemisphereLight(0xa9c2ee, 0x9a6e52, 0.64))
+    const sun = new THREE.DirectionalLight(0xffb26a, 2.35)
+    sun.position.copy(CY_SUN_DIR).multiplyScalar(110)
     sun.castShadow = true
     sun.shadow.mapSize.set(2048, 2048)
-    sun.shadow.camera.left = -38
-    sun.shadow.camera.right = 38
-    sun.shadow.camera.top = 38
-    sun.shadow.camera.bottom = -38
+    sun.shadow.camera.left = -44
+    sun.shadow.camera.right = 44
+    sun.shadow.camera.top = 44
+    sun.shadow.camera.bottom = -44
     sun.shadow.camera.near = 5
-    sun.shadow.camera.far = 160
-    sun.shadow.bias = -0.0004
+    sun.shadow.camera.far = 260
+    sun.shadow.bias = -0.0005
+    sun.shadow.normalBias = 0.03
     scene.add(sun)
+    // warm sky/bounce fill from the east so shaded whitewash stays readable
+    const fill = new THREE.DirectionalLight(0xb58f98, 0.62)
+    fill.position.set(40, 26, 30)
+    scene.add(fill)
 
-    // warm bounce in the plaza + terrace lantern glow
-    const plazaLight = new THREE.PointLight(0xfff0d0, 22, 26, 2)
+    // warm bounce in the plaza + terrace lantern glow + soft cove fill
+    const plazaLight = new THREE.PointLight(0xffc890, 20, 26, 2)
     plazaLight.position.set(-2, 4.5, -3)
     scene.add(plazaLight)
-    const terraceLight = new THREE.PointLight(0xffe6c0, 14, 14, 2)
-    terraceLight.position.set(12.4, 2.6, 1.6)
+    const terraceLight = new THREE.PointLight(0xffbd7e, 9, 11, 2)
+    terraceLight.position.set(11.8, 2.4, 0.9)
     scene.add(terraceLight)
+    const coveFill = new THREE.PointLight(0xffb47c, 16, 34, 2)
+    coveFill.position.set(-13, BEACH_Y + 4, -32)
+    scene.add(coveFill)
 
-    // ---- sky dome + sun disc ----
+    // ---- sunset sky dome + low sun glow ----
     {
-      const skyGeo = new THREE.SphereGeometry(400, 24, 12)
+      const skyGeo = new THREE.SphereGeometry(420, 32, 18)
       const skyMat = new THREE.ShaderMaterial({
         side: THREE.BackSide,
         depthWrite: false,
         uniforms: {
-          top: { value: new THREE.Color(0x7cb0de) },
-          mid: { value: new THREE.Color(0xd2e8f6) },
-          bot: { value: new THREE.Color(0xf2f8fd) }
+          top: { value: new THREE.Color(0x1e2c58) },
+          mid: { value: new THREE.Color(0x8a5478) },
+          bot: { value: new THREE.Color(0xffb678) },
+          deep: { value: new THREE.Color(0x2a4660) },
+          sunDir: { value: CY_SUN_DIR }
         },
         vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
         fragmentShader: `
-          varying vec3 vP; uniform vec3 top; uniform vec3 mid; uniform vec3 bot;
+          varying vec3 vP; uniform vec3 top; uniform vec3 mid; uniform vec3 bot; uniform vec3 deep; uniform vec3 sunDir;
           void main(){
-            float h = normalize(vP).y;
-            vec3 c = h < 0.08 ? mix(bot, mid, smoothstep(-0.15, 0.08, h)) : mix(mid, top, smoothstep(0.08, 0.6, h));
+            vec3 d = normalize(vP);
+            float h = d.y;
+            vec3 c = mix(bot, mid, smoothstep(-0.02, 0.22, h));
+            c = mix(c, top, smoothstep(0.18, 0.72, h));
+            vec3 under = mix(deep, bot, 0.35);
+            c = mix(under, c, smoothstep(-0.12, 0.02, h));
+            float s = max(dot(d, normalize(sunDir)), 0.0);
+            if (h > 0.0) {
+              vec2 sp = d.xz / (h + 0.22);
+              float n = sin(sp.x * 1.3 + sin(sp.y * 0.9 + 0.6) * 1.6) * 0.5 + 0.5;
+              n *= sin(sp.y * 2.2 - sp.x * 0.5 + 1.7) * 0.5 + 0.5;
+              n += 0.3 * (sin(sp.x * 3.9 + sp.y * 2.1 + 0.2) * 0.5 + 0.5);
+              float cloud = smoothstep(0.52, 0.93, n) * smoothstep(0.015, 0.08, h) * (1.0 - smoothstep(0.38, 0.72, h));
+              vec3 cloudCol = mix(vec3(0.36, 0.15, 0.3), vec3(1.28, 0.56, 0.32), pow(1.0 - clamp(h * 2.1, 0.0, 1.0), 1.5));
+              cloudCol = mix(cloudCol, vec3(1.5, 0.9, 0.52), pow(s, 5.0) * 0.7);
+              c = mix(c, cloudCol, cloud * 0.6);
+            }
+            c += vec3(1.0, 0.66, 0.36) * (pow(s, 80.0) * 0.55 + pow(s, 10.0) * 0.16);
             gl_FragColor = vec4(c, 1.0);
           }`
       })
       scene.add(new THREE.Mesh(skyGeo, skyMat))
       const sunTex = makeRadialTexture(128, [
-        [0, 'rgba(255,255,255,1)'],
-        [0.25, 'rgba(255,250,235,0.95)'],
-        [0.55, 'rgba(255,244,214,0.35)'],
-        [1, 'rgba(255,240,200,0)']
+        [0, 'rgba(255,252,240,1)'],
+        [0.22, 'rgba(255,236,190,0.92)'],
+        [0.5, 'rgba(255,188,110,0.45)'],
+        [1, 'rgba(255,140,70,0)']
       ])
       texAssets.push(sunTex)
-      const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: sunTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+      const sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: sunTex, color: new THREE.Color().setRGB(1.25, 0.78, 0.42),
+        transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false, fog: false
       }))
-      sunSprite.position.set(-190, 190, -160)
-      sunSprite.scale.setScalar(120)
-      scene.add(sunSprite)
+      sunGlow.position.copy(CY_SUN_POS)
+      sunGlow.scale.setScalar(34)
+      scene.add(sunGlow)
+      const sunHalo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: sunTex, color: 0xffb064, transparent: true, opacity: 0.1,
+        blending: THREE.AdditiveBlending, depthWrite: false, fog: false
+      }))
+      sunHalo.position.copy(CY_SUN_POS)
+      sunHalo.scale.setScalar(110)
+      scene.add(sunHalo)
     }
 
     // ---- shared materials ----
@@ -973,7 +1058,10 @@ export function useCycladesScene(containerRef) {
     M.woodDark = new THREE.MeshStandardMaterial({ map: toTex(makeWoodCanvas('#5a4632')), roughness: 0.85 })
     M.shutter = new THREE.MeshStandardMaterial({ map: toTex(makeShutterCanvas('#2e6b6b')), roughness: 0.75 })
     M.woodShutter = new THREE.MeshStandardMaterial({ map: toTex(makeShutterCanvas('#7a5a38')), roughness: 0.8 })
-    M.windowGlass = new THREE.MeshStandardMaterial({ map: toTex(makeWindowGlassCanvas()), roughness: 0.16, metalness: 0.15 })
+    M.windowGlass = new THREE.MeshStandardMaterial({
+      map: toTex(makeWindowGlassCanvas()), roughness: 0.16, metalness: 0.15,
+      emissive: 0xffa64a, emissiveIntensity: 0.4
+    })
     M.blue = new THREE.MeshStandardMaterial({ color: 0x2a5aa8, roughness: 0.55 })
     M.dome = new THREE.MeshStandardMaterial({ color: 0x3f6fb5, roughness: 0.5 })
     M.terra = new THREE.MeshStandardMaterial({ map: toTex(makeTerracottaCanvas()), roughness: 0.85 })
@@ -1003,7 +1091,7 @@ export function useCycladesScene(containerRef) {
     M.soil = new THREE.MeshStandardMaterial({ color: 0x3a2c1c, roughness: 0.98 })
     M.bottleGreen = new THREE.MeshStandardMaterial({ color: 0x2a5a32, roughness: 0.25, metalness: 0.1 })
     M.glassCup = new THREE.MeshStandardMaterial({ color: 0xe8f0f0, roughness: 0.12, metalness: 0.05, transparent: true, opacity: 0.55 })
-    M.bulb = new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb050, emissiveIntensity: 1.8, roughness: 0.4 })
+    M.bulb = new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffa845, emissiveIntensity: 3.4, roughness: 0.4 })
     M.laundryWhite = new THREE.MeshStandardMaterial({ map: toTex(makeClothCanvas('#f2efe4')), side: THREE.DoubleSide, roughness: 0.9 })
     M.laundryBlue = new THREE.MeshStandardMaterial({ map: toTex(makeClothCanvas('#6f9fc4')), side: THREE.DoubleSide, roughness: 0.9 })
     M.laundryRed = new THREE.MeshStandardMaterial({ map: toTex(makeClothCanvas('#b45a50')), side: THREE.DoubleSide, roughness: 0.9 })
@@ -1028,13 +1116,24 @@ export function useCycladesScene(containerRef) {
     createTaverna()
     createLaundry()
     createFauna()
+    // golden-hour detail pass
+    createSunPath()
+    createPlazaLights()
+    createBeachDressing()
+    createBeachFire()
+    createCats()
+    loadCycladesAssets()
 
     const onResize = () => {
       const w = container.clientWidth
       const h = container.clientHeight
+      const curDpr = Math.min(window.devicePixelRatio, 2)
       camera.aspect = w / h
       camera.updateProjectionMatrix()
+      renderer.setPixelRatio(curDpr)
       renderer.setSize(w, h)
+      composer.setPixelRatio(curDpr)
+      composer.setSize(w, h)
     }
     window.addEventListener('resize', onResize)
     dispose.onCleanup = () => {
@@ -1066,12 +1165,13 @@ export function useCycladesScene(containerRef) {
           g.rotation.z = Math.sin(elapsed * 1.1 + i * 1.7) * 0.06
         })
       }
-      if (flames) for (const f of flames) f.material.emissiveIntensity = 2.2 + Math.sin(elapsed * 13 + f.userData.i) * 0.6
+      if (flames) for (const f of flames) f.material.emissiveIntensity = 3.3 + Math.sin(elapsed * 13 + f.userData.i) * 0.8
       if (seaMapRef) seaMapRef.offset.x += delta * 0.003
       if (foamMapRef) foamMapRef.offset.x -= delta * 0.012
 
+      updateCycladesLife(elapsed, delta)
       updateController(delta)
-      renderer.render(scene, camera)
+      composer.render()
     }
     animate()
   }
@@ -1085,6 +1185,40 @@ export function useCycladesScene(containerRef) {
     return false
   }
 
+  function cancelSpot() {
+    for (const t of spotTimers) clearTimeout(t)
+    spotTimers = []
+    spotFade.value = false
+    ctrl.vel.set(0, 0, 0)
+    if (spotKey.value !== 'free') spotKey.value = 'free'
+  }
+
+  function teleportToSpot(key) {
+    const s = SPOTS[key]
+    if (!s) return
+    spotKey.value = key
+    ctrl.keys.clear()
+    ctrl.vel.set(0, 0, 0)
+    spotFade.value = true
+    for (const t of spotTimers) clearTimeout(t)
+    spotTimers = []
+    spotTimers.push(setTimeout(() => {
+      if (disposed) return
+      ctrl.pos.set(s.x, groundY(s.x, s.z), s.z)
+      ctrl.yaw = s.yaw * Math.PI / 180
+      ctrl.pitch = s.pitch
+      ctrl.bobAmp = 0
+      ctrl.vel.set(0, 0, 0)
+      camera.position.set(ctrl.pos.x, ctrl.pos.y + EYE, ctrl.pos.z)
+      camera.rotation.set(ctrl.pitch, ctrl.yaw, 0)
+    }, 170))
+    spotTimers.push(setTimeout(() => {
+      if (disposed) return
+      spotFade.value = false
+    }, 290))
+  }
+  spotOnRef = teleportToSpot
+
   function setupInput(dom) {
     const MOVE_CODES = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'])
     const isEditable = (t) => t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)
@@ -1092,6 +1226,7 @@ export function useCycladesScene(containerRef) {
       if (isEditable(e.target)) return
       if (MOVE_CODES.has(e.code)) {
         ctrl.keys.add(e.code)
+        cancelSpot()
         e.preventDefault()
       }
     }
@@ -1113,6 +1248,7 @@ export function useCycladesScene(containerRef) {
       const dy = e.clientY - ctrl.ly
       ctrl.lx = e.clientX
       ctrl.ly = e.clientY
+      if (dx !== 0 || dy !== 0) cancelSpot()
       ctrl.yaw -= dx * 0.0038
       ctrl.pitch = Math.max(-1.45, Math.min(1.45, ctrl.pitch - dy * 0.0038))
     }
@@ -1768,7 +1904,7 @@ export function useCycladesScene(containerRef) {
     }
     const churchLamp = new THREE.Mesh(
       new THREE.BoxGeometry(0.16, 0.22, 0.16),
-      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.1 })
+      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffb256, emissiveIntensity: 2.4 })
     )
     churchLamp.position.set(0, 3.55, 34.38)
     scene.add(churchLamp)
@@ -1886,7 +2022,7 @@ export function useCycladesScene(containerRef) {
     addContactShadow(-11.0, -9.1, 0.7, 0.7)
     const lantern = new THREE.Mesh(
       new THREE.BoxGeometry(0.26, 0.32, 0.26),
-      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.3 })
+      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffb256, emissiveIntensity: 2.8 })
     )
     lantern.position.set(-11.0, 2.44, -9.1)
     scene.add(lantern)
@@ -2472,7 +2608,7 @@ export function useCycladesScene(containerRef) {
     scene.add(post)
     const lantern = new THREE.Mesh(
       new THREE.BoxGeometry(0.28, 0.34, 0.28),
-      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffc070, emissiveIntensity: 1.4 })
+      new THREE.MeshStandardMaterial({ color: 0x2a2a24, roughness: 0.6, emissive: 0xffb256, emissiveIntensity: 2.8 })
     )
     lantern.position.set(12.55, 2.62, 1.6)
     scene.add(lantern)
@@ -2554,17 +2690,625 @@ export function useCycladesScene(containerRef) {
     addPottedPlant(12.8, 0.2, 0.8)
   }
 
+  // ---------- golden-hour detail pass: sun path, beach dressing, bonfire, cats, plaza lights ----------
+
+  function makeParasolTex(c1, c2) {
+    const canvas = document.createElement('canvas')
+    canvas.width = 256
+    canvas.height = 64
+    const ctx = canvas.getContext('2d')
+    const stripes = 8
+    for (let i = 0; i < stripes; i++) {
+      ctx.fillStyle = i % 2 === 0 ? c1 : c2
+      ctx.fillRect(i * (256 / stripes), 0, 256 / stripes + 0.5, 64)
+    }
+    const g = ctx.createLinearGradient(0, 0, 0, 64)
+    g.addColorStop(0, 'rgba(255,255,255,0.2)')
+    g.addColorStop(0.55, 'rgba(0,0,0,0)')
+    g.addColorStop(1, 'rgba(40,20,10,0.18)')
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, 256, 64)
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    tex.wrapS = THREE.RepeatWrapping
+    tex.anisotropy = 4
+    texAssets.push(tex)
+    return tex
+  }
+
+  function createSunPath() {
+    const tex = makeRadialTexture(128, [
+      [0, 'rgba(255,236,196,0.95)'],
+      [0.28, 'rgba(255,196,120,0.55)'],
+      [0.62, 'rgba(255,150,84,0.2)'],
+      [1, 'rgba(255,130,70,0)']
+    ])
+    texAssets.push(tex)
+    const dirXZ = new THREE.Vector2(CY_SUN_DIR.x, CY_SUN_DIR.z).normalize()
+    const yaw = Math.atan2(dirXZ.x, dirXZ.y)
+    const defs = [
+      { dist: 155, w: 30, l: 240, opacity: 0.18, y: SEA_Y + 0.055 },
+      { dist: 105, w: 11, l: 120, opacity: 0.32, y: SEA_Y + 0.062 },
+      { dist: 62, w: 5.5, l: 52, opacity: 0.4, y: SEA_Y + 0.07 }
+    ]
+    for (const d of defs) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex, color: 0xffbf7e, transparent: true, opacity: d.opacity,
+        blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide
+      })
+      const geo = new THREE.PlaneGeometry(d.w, d.l)
+      geo.rotateX(-Math.PI / 2)
+      const mesh = new THREE.Mesh(geo, mat)
+      mesh.position.set(dirXZ.x * d.dist, d.y, dirXZ.y * d.dist)
+      mesh.rotation.y = yaw
+      mesh.renderOrder = 2
+      scene.add(mesh)
+      sunPathMats.push({ mat, base: d.opacity, phase: d.dist * 0.02 })
+    }
+  }
+
+  function createBeachDressing() {
+    const tealTex = makeParasolTex('#2b8580', '#f3e8d2')
+    const coralTex = makeParasolTex('#c9563a', '#f3e8d2')
+    const blueTex = makeParasolTex('#2f67a8', '#f3e8d2')
+    const parasolMats = [tealTex, coralTex, blueTex].map((tex) => new THREE.MeshStandardMaterial({
+      map: tex, roughness: 0.82, side: THREE.DoubleSide, emissive: 0x3a2414, emissiveIntensity: 0.12
+    }))
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x8a6a48, roughness: 0.85 })
+    const fabricCream = new THREE.MeshStandardMaterial({ color: 0xf2e6cf, roughness: 0.9, side: THREE.DoubleSide })
+    const fabricTeal = new THREE.MeshStandardMaterial({ color: 0x2f7f82, roughness: 0.9, side: THREE.DoubleSide })
+    const fabricCoral = new THREE.MeshStandardMaterial({ color: 0xc9563a, roughness: 0.9, side: THREE.DoubleSide })
+
+    const addLounger = (x, z, ry, fabricMat) => {
+      const g = new THREE.Group()
+      for (const sx of [-0.34, 0.34]) {
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 1.5), M.wood)
+        rail.position.set(sx, 0.3, 0.2)
+        rail.castShadow = true
+        g.add(rail)
+        for (const lz of [-0.42, 0.08, 0.78]) {
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.3, 0.06), M.woodDark)
+          leg.position.set(sx, 0.15, lz)
+          g.add(leg)
+        }
+      }
+      const seat = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.045, 0.95), fabricMat)
+      seat.position.set(0, 0.4, 0.32)
+      seat.rotation.x = -0.06
+      seat.castShadow = true
+      g.add(seat)
+      const back = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.045, 0.82), fabricMat)
+      back.position.set(0, 0.62, -0.42)
+      back.rotation.x = 0.62
+      back.castShadow = true
+      g.add(back)
+      const pillow = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.09, 0.24), fabricCream)
+      pillow.position.set(0, 0.87, -0.62)
+      pillow.rotation.x = 0.62
+      g.add(pillow)
+      g.position.set(x, BEACH_Y + 0.01, z)
+      g.rotation.y = ry
+      scene.add(g)
+      addContactShadow(x, z, 1.5, 1.9, BEACH_Y + 0.014)
+    }
+
+    const addParasol = (x, z, matIndex, tilt = 0.1, sideTable = false) => {
+      const g = new THREE.Group()
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 2.3, 8), poleMat)
+      pole.position.y = 1.15
+      pole.castShadow = true
+      g.add(pole)
+      const canopy = new THREE.Mesh(new THREE.ConeGeometry(1.42, 0.48, 12, 1, true), parasolMats[matIndex])
+      canopy.position.y = 2.14
+      canopy.castShadow = true
+      g.add(canopy)
+      const finial = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), M.woodDark)
+      finial.position.y = 2.43
+      g.add(finial)
+      const valance = new THREE.Mesh(new THREE.CylinderGeometry(1.42, 1.42, 0.12, 12, 1, true), parasolMats[matIndex])
+      valance.position.y = 1.9
+      g.add(valance)
+      g.position.set(x, BEACH_Y, z)
+      g.rotation.z = tilt
+      g.rotation.x = 0.05
+      scene.add(g)
+      addContactShadow(x, z, 2.2, 2.2, BEACH_Y + 0.013)
+      if (sideTable) {
+        const table = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.36, 0.4), M.wood)
+        table.position.set(x + 0.95, BEACH_Y + 0.18, z + 0.3)
+        table.castShadow = true
+        scene.add(table)
+        const bottle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.04, 0.24, 8), M.bottleGreen)
+        bottle.position.set(x + 0.95, BEACH_Y + 0.48, z + 0.3)
+        scene.add(bottle)
+        const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.028, 0.1, 8), M.glassCup)
+        cup.position.set(x + 0.82, BEACH_Y + 0.41, z + 0.42)
+        scene.add(cup)
+      }
+    }
+
+    // camp A (west) + camp B (center-west) + lone lounger by the east rocks
+    addParasol(-21.4, -35.2, 0, 0.1)
+    addLounger(-22.3, -34.2, Math.PI + 0.12, fabricCream)
+    addLounger(-20.6, -34.6, Math.PI - 0.12, fabricTeal)
+    addParasol(-23.2, -31.8, 1, -0.08, true)
+    addLounger(-22.4, -31.0, Math.PI - 0.18, fabricCoral)
+    addParasol(-2.9, -35.9, 2, 0.09)
+    addLounger(-3.4, -35.2, Math.PI + 0.2, fabricCream)
+    for (const [tx, tz, mat] of [[-22.28, -34.25, fabricTeal], [-22.42, -31.05, fabricCream], [-3.48, -35.22, fabricCoral]]) {
+      const towel = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.07, 0.3), mat)
+      towel.position.set(tx + 0.15, BEACH_Y + 0.55, tz + 0.15)
+      towel.rotation.y = 0.2
+      scene.add(towel)
+    }
+  }
+
+  function createBeachFire() {
+    const fx = -17.6, fz = -36.4
+    const g = new THREE.Group()
+    g.position.set(fx, BEACH_Y, fz)
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x6f675c, roughness: 0.95, flatShading: true })
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4
+      const s = new THREE.Mesh(new THREE.DodecahedronGeometry(0.16 + (i % 2) * 0.04, 0), stoneMat)
+      s.position.set(Math.cos(a) * 0.58, 0.08, Math.sin(a) * 0.58)
+      s.rotation.set(a, i, 0)
+      s.castShadow = true
+      g.add(s)
+    }
+    const logMat = new THREE.MeshStandardMaterial({ color: 0x3a2c22, roughness: 0.95 })
+    for (let i = 0; i < 4; i++) {
+      const a = i * Math.PI / 4 + 0.3
+      const log = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.08, 0.85, 7), logMat)
+      log.position.set(Math.cos(a) * 0.16, 0.24, Math.sin(a) * 0.16)
+      log.rotation.z = Math.PI / 2 - 0.35
+      log.rotation.y = a
+      log.castShadow = true
+      g.add(log)
+    }
+    const emberMat = new THREE.MeshStandardMaterial({ color: 0xff7a2a, emissive: 0xff5a14, emissiveIntensity: 2.2, roughness: 0.6 })
+    for (let i = 0; i < 5; i++) {
+      const e = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), emberMat)
+      const a = i * 1.3
+      e.position.set(Math.cos(a) * 0.2, 0.16 + (i % 2) * 0.08, Math.sin(a) * 0.2)
+      g.add(e)
+    }
+    const flameDefs = [
+      { x: 0, z: 0, r: 0.24, h: 0.82, color: 0xff5e1c, opacity: 0.58 },
+      { x: 0.06, z: 0.05, r: 0.15, h: 0.62, color: 0xff9430, opacity: 0.68 },
+      { x: -0.04, z: 0.02, r: 0.08, h: 0.44, color: 0xffd27a, opacity: 0.76 }
+    ]
+    const fireFlames = []
+    for (const fd of flameDefs) {
+      const f = new THREE.Mesh(
+        new THREE.ConeGeometry(fd.r, fd.h, 8, 3, true),
+        new THREE.MeshBasicMaterial({ color: fd.color, transparent: true, opacity: fd.opacity, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide })
+      )
+      f.geometry.translate(0, fd.h / 2, 0)
+      f.position.set(fd.x, 0.24, fd.z)
+      g.add(f)
+      fireFlames.push({ mesh: f, baseH: fd.h, phase: fd.x * 10 })
+    }
+    const light = new THREE.PointLight(0xff8a3c, 13, 18, 2)
+    light.position.set(0, 0.9, 0)
+    g.add(light)
+    const bench = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 1.7, 9), M.wood)
+    bench.rotation.z = Math.PI / 2
+    bench.rotation.y = 0.5
+    bench.position.set(-1.1, 0.22, 1.0)
+    bench.castShadow = true
+    g.add(bench)
+    scene.add(g)
+    addContactShadow(fx, fz, 1.8, 1.8, BEACH_Y + 0.015)
+    beachFire = { group: g, light, flames: fireFlames, baseIntensity: 13 }
+  }
+
+  function createPlazaLights() {
+    const addStrand = (a, b, sag, bulbCount) => {
+      const pts = []
+      for (let i = 0; i <= 12; i++) {
+        const t = i / 12
+        pts.push(new THREE.Vector3(
+          a.x + (b.x - a.x) * t,
+          a.y + (b.y - a.y) * t - Math.sin(t * Math.PI) * sag,
+          a.z + (b.z - a.z) * t
+        ))
+      }
+      const curve = new THREE.CatmullRomCurve3(pts)
+      scene.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.012, 4, false), M.cable))
+      for (let k = 1; k <= bulbCount; k++) {
+        const t = k / (bulbCount + 1)
+        const p = curve.getPoint(t)
+        const socket = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.1, 6), M.iron)
+        socket.position.set(p.x, p.y - 0.05, p.z)
+        scene.add(socket)
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.07, 10, 8), M.bulb)
+        bulb.position.set(p.x, p.y - 0.13, p.z)
+        scene.add(bulb)
+      }
+    }
+    addStrand(new THREE.Vector3(-6.25, 4.7, -6.3), new THREE.Vector3(2.55, 4.8, -6.1), 0.55, 8)
+    addStrand(new THREE.Vector3(-6.25, 4.2, -0.3), new THREE.Vector3(2.55, 4.35, -1.5), 0.4, 7)
+  }
+
+  function createCats() {
+    const makeCat = ({ fur, belly, stripe = null, pose = 'sit' }) => {
+      const g = new THREE.Group()
+      const furMat = new THREE.MeshStandardMaterial({ color: fur, roughness: 0.86 })
+      const bellyMat = new THREE.MeshStandardMaterial({ color: belly, roughness: 0.88 })
+      const darkMat = new THREE.MeshStandardMaterial({ color: 0x2c2622, roughness: 0.7 })
+      const eyeMat = new THREE.MeshStandardMaterial({ color: 0xd4ea62, emissive: 0x7a9a20, emissiveIntensity: 0.55, roughness: 0.25 })
+      if (pose === 'sit') {
+        const haunch = new THREE.Mesh(new THREE.SphereGeometry(0.17, 12, 9), furMat)
+        haunch.scale.set(1.0, 0.95, 1.15)
+        haunch.position.set(0, 0.17, -0.05)
+        g.add(haunch)
+        const chest = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 9), furMat)
+        chest.scale.set(0.86, 1.35, 0.86)
+        chest.position.set(0, 0.31, 0.06)
+        chest.rotation.x = -0.22
+        g.add(chest)
+        const bib = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), bellyMat)
+        bib.scale.set(0.8, 1.2, 0.6)
+        bib.position.set(0, 0.31, 0.14)
+        g.add(bib)
+        for (const sx of [-0.07, 0.07]) {
+          const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, 0.3, 8), furMat)
+          leg.position.set(sx, 0.15, 0.12)
+          g.add(leg)
+          const paw = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), bellyMat)
+          paw.scale.set(1.0, 0.5, 1.3)
+          paw.position.set(sx, 0.03, 0.16)
+          g.add(paw)
+        }
+        const tailCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(0.02, 0.08, -0.16),
+          new THREE.Vector3(0.19, 0.05, 0.0),
+          new THREE.Vector3(0.22, 0.05, 0.22),
+          new THREE.Vector3(0.1, 0.06, 0.34)
+        ])
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(tailCurve, 18, 0.034, 6), furMat))
+      } else {
+        const body = new THREE.Mesh(new THREE.SphereGeometry(0.17, 12, 9), furMat)
+        body.scale.set(1.5, 0.62, 0.82)
+        body.position.set(0, 0.12, 0.0)
+        g.add(body)
+        const bellyLoaf = new THREE.Mesh(new THREE.SphereGeometry(0.12, 10, 8), bellyMat)
+        bellyLoaf.scale.set(1.35, 0.4, 0.75)
+        bellyLoaf.position.set(0, 0.07, -0.02)
+        g.add(bellyLoaf)
+        const tailCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(0.22, 0.07, -0.02),
+          new THREE.Vector3(0.36, 0.05, -0.08),
+          new THREE.Vector3(0.46, 0.04, 0.0),
+          new THREE.Vector3(0.5, 0.04, 0.12)
+        ])
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(tailCurve, 16, 0.032, 6), furMat))
+      }
+      // head pivot
+      const head = new THREE.Group()
+      head.position.set(0, pose === 'sit' ? 0.46 : 0.19, pose === 'sit' ? 0.11 : 0.24)
+      const skull = new THREE.Mesh(new THREE.SphereGeometry(0.115, 12, 10), furMat)
+      skull.scale.set(1.0, 0.92, 1.0)
+      head.add(skull)
+      const muzzle = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), bellyMat)
+      muzzle.scale.set(1.15, 0.75, 0.9)
+      muzzle.position.set(0, -0.035, 0.085)
+      head.add(muzzle)
+      const nose = new THREE.Mesh(new THREE.SphereGeometry(0.02, 6, 5), new THREE.MeshStandardMaterial({ color: 0xe58a8a, roughness: 0.5 }))
+      nose.position.set(0, -0.02, 0.14)
+      head.add(nose)
+      for (const sx of [-1, 1]) {
+        const ear = new THREE.Mesh(new THREE.ConeGeometry(0.052, 0.13, 4), furMat)
+        ear.position.set(sx * 0.072, 0.115, -0.01)
+        ear.rotation.y = Math.PI / 4
+        ear.rotation.z = sx * -0.16
+        head.add(ear)
+        const inner = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.08, 4), new THREE.MeshStandardMaterial({ color: 0xf2b6b0, roughness: 0.7 }))
+        inner.position.set(sx * 0.072, 0.112, 0.008)
+        inner.rotation.y = Math.PI / 4
+        inner.rotation.z = sx * -0.16
+        head.add(inner)
+        if (pose === 'sit') {
+          const eye = new THREE.Mesh(new THREE.SphereGeometry(0.02, 8, 6), eyeMat)
+          eye.scale.set(0.8, 1.0, 0.5)
+          eye.position.set(sx * 0.05, 0.025, 0.095)
+          head.add(eye)
+          const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.009, 6, 5), darkMat)
+          pupil.scale.set(0.45, 1.3, 0.6)
+          pupil.position.set(sx * 0.05, 0.025, 0.113)
+          head.add(pupil)
+        } else {
+          const eye = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.009, 0.02), darkMat)
+          eye.position.set(sx * 0.05, 0.02, 0.098)
+          eye.rotation.z = sx * 0.15
+          head.add(eye)
+        }
+        for (let w = 0; w < 2; w++) {
+          const wh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.005, 0.005), new THREE.MeshBasicMaterial({ color: 0xf5efe2 }))
+          wh.position.set(sx * 0.13, -0.04 + w * 0.025, 0.105)
+          wh.rotation.y = sx * 0.3
+          wh.rotation.z = sx * (w === 0 ? 0.12 : -0.06)
+          head.add(wh)
+        }
+      }
+      if (stripe !== null) {
+        const stripeMat = new THREE.MeshStandardMaterial({ color: stripe, roughness: 0.86 })
+        for (let k = -1; k <= 1; k++) {
+          const st = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.012, 0.12), stripeMat)
+          st.position.set(k * 0.045, 0.112, 0.0)
+          head.add(st)
+        }
+      }
+      g.add(head)
+      g.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      return { group: g, head }
+    }
+
+    // 1. orange tabby sitting on a taverna chair
+    const tabby = makeCat({ fur: 0xd8863f, belly: 0xf4e3c8, stripe: 0xa55a24, pose: 'sit' })
+    tabby.group.position.set(12.15, 0.49, 0.7)
+    tabby.group.rotation.y = -1.25
+    tabby.group.scale.setScalar(0.78)
+    scene.add(tabby.group)
+    critters.push({ ...tabby, kind: 'sit', phase: 0.4, baseY: 0.49 })
+
+    // 2. white-grey cat loafing on the terrace parapet facing the sunset sea
+    const loaf = makeCat({ fur: 0xdcd6cb, belly: 0xf5f1e6, stripe: null, pose: 'loaf' })
+    loaf.group.position.set(13.22, 0.815, -1.6)
+    loaf.group.rotation.y = Math.PI / 2 + 0.1
+    loaf.group.scale.setScalar(0.9)
+    scene.add(loaf.group)
+    critters.push({ ...loaf, kind: 'loaf', phase: 2.1, baseY: 0.815 })
+
+    // 3. tuxedo beach cat sitting by the shoreline watching the caique
+    const tux = makeCat({ fur: 0x2e2f33, belly: 0xf3efe4, stripe: null, pose: 'sit' })
+    tux.group.position.set(-11.0, BEACH_Y + 0.01, -33.6)
+    tux.group.rotation.y = 2.9
+    tux.group.scale.setScalar(0.8)
+    scene.add(tux.group)
+    addContactShadow(-11.0, -33.6, 0.9, 0.9, BEACH_Y + 0.014)
+    critters.push({ ...tux, kind: 'sit', phase: 4.2, baseY: BEACH_Y + 0.01 })
+  }
+
+  // ---------- Blender hero assets: windmill islet, caique, plaza donkey ----------
+
+  function createWindmillIslet() {
+    const cx = 27.0, cz = -19.2
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0x918779, roughness: 0.95, flatShading: true })
+    const rockDark = new THREE.MeshStandardMaterial({ color: 0x746b5f, roughness: 0.96, flatShading: true })
+    const rocks = [
+      [0.0, -5.2, 0.0, 5.3, 4.2, 4.4, rockMat],
+      [-3.8, -5.7, 1.6, 3.5, 3.4, 3.2, rockDark],
+      [3.4, -5.9, 2.0, 3.2, 3.0, 3.0, rockMat],
+      [3.8, -5.5, -2.2, 3.6, 3.5, 3.2, rockDark],
+      [-3.2, -6.0, -2.4, 3.1, 2.9, 2.8, rockMat],
+      [0.8, -6.3, 3.2, 2.5, 2.6, 2.4, rockDark],
+      [-1.0, -4.6, -0.4, 4.6, 3.7, 4.0, rockMat]
+    ]
+    for (const [dx, dy, dz, sx, sy, sz, mat] of rocks) {
+      const m = new THREE.Mesh(new THREE.DodecahedronGeometry(1, 0), mat)
+      m.position.set(cx + dx, dy, cz + dz)
+      m.scale.set(sx, sy, sz)
+      m.rotation.set(vhash(dx, 1, dz) * 0.4, vhash(2, dz, dx) * Math.PI, vhash(dz, dx, 3) * 0.4)
+      m.castShadow = true
+      m.receiveShadow = true
+      scene.add(m)
+    }
+    const skirt = new THREE.Mesh(new THREE.CylinderGeometry(2.3, 3.9, 4.2, 12), rockDark)
+    skirt.position.set(cx, -3.2, cz)
+    scene.add(skirt)
+    // whitewashed terrace pad under the windmill
+    const pad = new THREE.Mesh(new THREE.CylinderGeometry(3.1, 3.5, 0.5, 20), M.plasterDark)
+    pad.position.set(cx, -1.28, cz)
+    pad.receiveShadow = true
+    pad.castShadow = true
+    scene.add(pad)
+    // tiny whitewashed chapel with blue dome beside the windmill
+    const chapel = new THREE.Group()
+    const body = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.8, 2.4), M.white)
+    body.position.y = 0.9
+    body.castShadow = true
+    chapel.add(body)
+    const domeBase = new THREE.Mesh(new THREE.CylinderGeometry(0.98, 1.02, 0.32, 18), M.white)
+    domeBase.position.y = 1.92
+    domeBase.castShadow = true
+    chapel.add(domeBase)
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.95, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2), M.dome)
+    dome.position.y = 2.06
+    dome.castShadow = true
+    chapel.add(dome)
+    const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.45, 0.04), M.white)
+    crossV.position.y = 3.3
+    chapel.add(crossV)
+    const crossH = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.04, 0.04), M.white)
+    crossH.position.y = 3.38
+    chapel.add(crossH)
+    const door = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.0, 0.08), M.blue)
+    door.position.set(0, 0.55, 1.22)
+    chapel.add(door)
+    const win = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.38, 0.05), M.windowGlass)
+    win.position.set(0, 1.25, 1.24)
+    chapel.add(win)
+    chapel.position.set(cx + 2.45, -1.03, cz - 0.55)
+    chapel.rotation.y = -0.85
+    scene.add(chapel)
+  }
+
+  function loadCycladesAssets() {
+    const loader = new GLTFLoader()
+    const load = (url) => loader.loadAsync(url)
+    const smokeTex = makeRadialTexture(64, [
+      [0, 'rgba(240,234,224,0.6)'],
+      [0.55, 'rgba(200,194,186,0.24)'],
+      [1, 'rgba(170,166,160,0)']
+    ])
+    texAssets.push(smokeTex)
+    const UP = new THREE.Vector3(0, 1, 0)
+
+    // ---- windmill on the rocky islet (east / north-east of the terrace) ----
+    load(CYCLADES_MODELS.windmill).then((gltf) => {
+      if (disposed) return
+      const root = gltf.scene
+      root.traverse((o) => {
+        if (o.isMesh) {
+          o.castShadow = true
+          o.receiveShadow = true
+          if (o.material?.name === 'CycSailCanvas') {
+            o.material.emissive = new THREE.Color(0x5a3a22)
+            o.material.emissiveIntensity = 0.32
+          }
+        }
+      })
+      windmillSails = root.getObjectByName('WindmillSails')
+      if (windmillSails) windmillSails.castShadow = true
+      root.position.set(27.0, -1.05, -19.2)
+      root.rotation.y = -0.75
+      root.scale.setScalar(1.12)
+      scene.add(root)
+      windmill = { group: root }
+      createWindmillIslet()
+    }).catch((err) => console.warn('[cyclades] windmill GLB failed to load', err))
+
+    // ---- caique floating in the cove off the beach ----
+    load(CYCLADES_MODELS.caique).then((gltf) => {
+      if (disposed) return
+      const group = gltf.scene
+      group.traverse((o) => {
+        if (o.isMesh) {
+          o.castShadow = true
+          o.receiveShadow = true
+          if (o.material?.name === 'FurledCanvas') {
+            o.material.emissive = new THREE.Color(0x5a3a22)
+            o.material.emissiveIntensity = 0.28
+          }
+        }
+      })
+      const baseX = -14.4, baseZ = -43.4, baseY = SEA_Y + 0.02, baseYaw = -Math.PI / 2 - 0.12
+      group.position.set(baseX, baseY, baseZ)
+      group.rotation.y = baseYaw
+      scene.add(group)
+      caique = { group, baseX, baseY, baseZ, baseYaw, phase: 0.7 }
+      caiqueLight = new THREE.PointLight(0xffb46c, 16, 16, 2)
+      caiqueLight.position.set(0.55, 1.9, -1.15)
+      group.add(caiqueLight)
+      const bowFill = new THREE.PointLight(0xffc07a, 6, 9, 2)
+      bowFill.position.set(0, 1.3, 3.3)
+      group.add(bowFill)
+      const smokeBase = new THREE.Vector3(0.36, 2.66, -2.28).applyAxisAngle(UP, baseYaw).add(group.position)
+      for (let i = 0; i < 5; i++) {
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: smokeTex, color: 0xe0d2bc, transparent: true, opacity: 0.2, depthWrite: false
+        }))
+        sp.position.copy(smokeBase)
+        sp.scale.setScalar(0.55)
+        scene.add(sp)
+        caiqueSmoke.push({ sprite: sp, base: smokeBase.clone(), phase: i / 5 })
+      }
+      if (gullMaterials) {
+        const pg = createPerchedGull(gullMaterials)
+        pg.group.scale.setScalar(0.78)
+        pg.group.position.set(0.05, 1.12, 3.52)
+        pg.group.rotation.y = Math.PI * 0.85
+        group.add(pg.group)
+        extraPerched.push({ ...pg, phase: 1.7 })
+      }
+    }).catch((err) => console.warn('[cyclades] caique GLB failed to load', err))
+
+    // ---- donkey standing in the plaza by the bell tower ----
+    load(CYCLADES_MODELS.donkey).then((gltf) => {
+      if (disposed) return
+      const root = gltf.scene
+      root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true } })
+      root.position.set(-4.55, 0, -5.05)
+      root.rotation.y = 1.1
+      root.scale.setScalar(0.86)
+      scene.add(root)
+      donkey = {
+        group: root,
+        head: root.getObjectByName('DonkeyHead'),
+        tail: root.getObjectByName('DonkeyTail'),
+        phase: 0.6
+      }
+      addContactShadow(-4.55, -5.05, 2.4, 1.6, 0.014)
+    }).catch((err) => console.warn('[cyclades] donkey GLB failed to load', err))
+  }
+
+  function updateCycladesLife(elapsed, delta) {
+    if (windmillSails) windmillSails.rotation.z = -elapsed * 0.55
+    if (caique) {
+      const c = caique
+      c.group.position.y = c.baseY + Math.sin(elapsed * 0.9 + c.phase) * 0.06
+      c.group.rotation.y = c.baseYaw + Math.sin(elapsed * 0.28 + c.phase) * 0.03
+      c.group.rotation.x = Math.sin(elapsed * 0.75 + c.phase) * 0.03
+      c.group.rotation.z = Math.sin(elapsed * 0.85 + c.phase * 1.3) * 0.045
+      if (caiqueLight) caiqueLight.intensity = 15 + Math.sin(elapsed * 6.7 + 0.8) * 1.8 + Math.sin(elapsed * 13.1) * 0.8
+    }
+    for (const s of caiqueSmoke) {
+      const f = (elapsed * 0.16 + s.phase) % 1
+      s.sprite.position.set(
+        s.base.x + f * 1.4 + Math.sin(elapsed * 0.6 + f * 6.5 + s.phase * 9) * 0.22,
+        s.base.y + f * 2.6,
+        s.base.z + f * 0.7 + Math.cos(elapsed * 0.5 + f * 5) * 0.2
+      )
+      const sc = 0.45 + f * 1.9
+      s.sprite.scale.set(sc, sc, 1)
+      s.sprite.material.opacity = 0.24 * Math.sin(Math.PI * f) * (1 - f * 0.4)
+    }
+    if (donkey) {
+      const d = donkey
+      const nod = Math.sin(elapsed * 0.8 + d.phase) * 0.08 + Math.max(0, Math.sin(elapsed * 1.7 + d.phase)) * 0.04
+      if (d.head) {
+        d.head.rotation.x = nod
+        d.head.rotation.y = Math.sin(elapsed * 0.36 + d.phase) * 0.22
+        d.head.rotation.z = Math.sin(elapsed * 0.5 + 1.2) * 0.04
+      }
+      if (d.tail) {
+        d.tail.rotation.z = Math.sin(elapsed * 2.1 + d.phase) * 0.28
+        d.tail.rotation.x = Math.sin(elapsed * 1.4 + d.phase) * 0.12
+      }
+      d.group.position.y = Math.sin(elapsed * 0.9 + d.phase) * 0.008
+    }
+    for (const c of critters) {
+      const look = Math.sin(elapsed * 0.55 + c.phase) + 0.35 * Math.sin(elapsed * 1.7 + c.phase * 2.3)
+      if (c.kind === 'loaf') {
+        c.head.rotation.y = look * 0.25
+        c.head.rotation.x = -0.15 + Math.sin(elapsed * 0.9 + c.phase) * 0.05
+        c.group.scale.y = (c.group.userData.baseScaleY || (c.group.userData.baseScaleY = c.group.scale.y)) * (1 + Math.sin(elapsed * 1.1 + c.phase) * 0.025)
+      } else {
+        const quick = Math.max(0, Math.sin(elapsed * 0.23 + c.phase)) > 0.92 ? Math.sin(elapsed * 14 + c.phase) * 0.25 : 0
+        c.head.rotation.y = look * 0.5 + quick
+        c.head.rotation.x = Math.sin(elapsed * 0.8 + c.phase) * 0.08
+      }
+    }
+    if (beachFire) {
+      const bf = beachFire
+      for (const f of bf.flames) {
+        const k = 0.82 + 0.26 * Math.sin(elapsed * 9 + f.phase) + 0.1 * Math.sin(elapsed * 17.3 + f.phase * 2)
+        f.mesh.scale.set(0.9 + 0.12 * Math.sin(elapsed * 7 + f.phase), k, 0.9 + 0.12 * Math.cos(elapsed * 6 + f.phase))
+      }
+      bf.light.intensity = bf.baseIntensity + Math.sin(elapsed * 11.2) * 3.5 + Math.sin(elapsed * 17.7 + 1) * 2
+    }
+    for (const s of sunPathMats) {
+      s.mat.opacity = s.base * (0.9 + 0.1 * Math.sin(elapsed * 0.8 + s.phase))
+    }
+    for (const pg of extraPerched) updatePerchedGull(pg, elapsed)
+  }
+
   // ---------- fauna: gulls circling overhead (shared model from models/gull.js) ----------
 
   function createFauna() {
     const materials = createGullMaterials()
+    gullMaterials = materials
     texAssets.push(materials.wingTex, materials.tailTex)
 
     const CFG = [
       { cx: 0, cy: 13, cz: -8, r: 11, speed: 0.32, phase: 0 },
       { cx: 26, cy: 10, cz: -38, r: 16, speed: 0.24, phase: 2.2 },
       { cx: -4, cy: 9, cz: 16, r: 8, speed: 0.4, phase: 4.1 },
-      { cx: -12, cy: 3.5, cz: -30, r: 9, speed: 0.36, phase: 5.4 }
+      { cx: -12, cy: 3.5, cz: -30, r: 9, speed: 0.36, phase: 5.4 },
+      { cx: 24, cy: 16, cz: -16, r: 13, speed: 0.29, phase: 3.3 },
+      { cx: -8, cy: 7.5, cz: -34, r: 10.5, speed: 0.34, phase: 1.8 }
     ]
     gulls = []
     for (const cfg of CFG) {
@@ -2603,6 +3347,9 @@ export function useCycladesScene(containerRef) {
   function dispose() {
     disposed = true
     cancelAnimationFrame(frame)
+    for (const t of spotTimers) clearTimeout(t)
+    spotTimers = []
+    spotOnRef = null
     dispose.onCleanup?.()
     if (!scene) return
     scene.traverse((obj) => {
@@ -2610,10 +3357,26 @@ export function useCycladesScene(containerRef) {
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
       for (const m of mats) m?.dispose?.()
     })
+    composer?.passes?.slice().forEach((pass) => pass.dispose?.())
+    composer?.dispose?.()
+    composer = null
+    bloomPass = null
     for (const t of texAssets) t.dispose()
+    texAssets.length = 0
+    windmill = windmillSails = caique = donkey = null
+    caiqueLight = null
+    beachFire = null
+    critters = []
+    extraPerched = []
+    caiqueSmoke.length = 0
+    sunPathMats = []
     renderer?.dispose()
     renderer = scene = camera = null
   }
 
-  return { init, dispose }
+  function spotOn(key) {
+    spotOnRef?.(key)
+  }
+
+  return { init, dispose, spotOn, spotKey, spotFade }
 }

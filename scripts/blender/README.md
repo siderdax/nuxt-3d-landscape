@@ -30,6 +30,14 @@ These scripts build the Blender-authored GLB assets used by `app/composables/use
 | `build_ocean_buoy.py` | `public/models/ocean/ocean-buoy.glb` — red harbor buoy with brass cage, bell and emissive beacon lamp |
 | `build_ocean_arch.py` | `public/models/ocean/ocean-arch.glb` — low-poly sea-stack rock arch and jagged spire for the horizon silhouette |
 
+## Cyclades
+
+| Script | Output |
+| --- | --- |
+| `build_cyclades_windmill.py` | `public/models/cyclades/cyclades-windmill.glb` — whitewashed Cycladic windmill with conical thatch roof, blue door/shutters, glowing window, and separate rotating `WindmillSails` node |
+| `build_cyclades_caique.py` | `public/models/cyclades/cyclades-caique.glb` — traditional Greek kaiki fishing boat with blue hull, cream/coral strakes, wheelhouse, mast/boom, furled sail, lanterns and fishing gear |
+| `build_cyclades_donkey.py` | `public/models/cyclades/cyclades-donkey.glb` — island donkey with saddle blanket, flower/orange panniers and halter, with separate animated `DonkeyHead` and `DonkeyTail` nodes |
+
 `city_common.py` holds the shared modelling helpers (materials, superellipse lofting, bevelled primitives, prism extrusions, wheel builder and GLB export).
 
 ## Conventions
@@ -40,6 +48,7 @@ These scripts build the Blender-authored GLB assets used by `app/composables/use
 - Emissive materials (`LightWhite`, `LightRed`, `NeonCyan`, `NeonPink`, `RoofSign`, `ThrusterGlow`, `GlassLit`) are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
 - Lake buildings front toward `-Y` in Blender (`+Z` in Three.js), and the launch/canoe bow points toward `-Y`. Lake emissive materials (`GlassWarm`, `Bulb`, `Lantern`) bloom via the landscape composer; smoke and wake sprites are added procedurally at runtime.
 - Ocean assets follow the same Z-up, forward-toward-`-Y` convention (dock steps at `+Y` shore end, dock extends toward `-Y`; hut front faces `-Y`; sloop/buoy origin at the waterline). Ocean emissive materials (`LanternGlow`, `GlassWarm`) feed the bloom composer; dock/hut/sloop/buoy point lights, chimney smoke and perched gulls are attached at runtime.
+- Cyclades assets face `-Y` in Blender (`+Z` in Three.js). `WindmillSails` is a separate node whose pivot is the hub so it can spin around its local Z axis; `DonkeyHead` and `DonkeyTail` use pivot origins at the neck/tail base so the runtime can nod and swish them. Emissive `CycGlassWarm`/`LanternGlow` materials and the runtime-tinted `CycSailCanvas`/`FurledCanvas` feed the dusk bloom pass.
 
 ## Rebuilding
 
