@@ -1,5 +1,9 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { useCameraMove } from './useCameraMove'
 
 const PLANET_POS = new THREE.Vector3(-8, 0, -6)
@@ -7,8 +11,27 @@ const PLANET_R = 26
 const BELT_TILT = 0.31
 const STAR_POS = new THREE.Vector3(144, 30, -241)
 const SUN_DIR = new THREE.Vector3(0.75, 0.35, 0.555).normalize()
+const SUN_POS = SUN_DIR.clone().multiplyScalar(520)
 const RING_INNER = 33
 const RING_OUTER = 62
+
+const OUTPOST_SCALE = 1.6
+const OUTPOST_CENTER = new THREE.Vector3(55, 10, -50)
+const OUTPOST_RING_R = 7.6
+const MS_ORBIT_R = 18.5
+const SQUADRON_RX = 112
+const SQUADRON_RZ = 104
+const SQUADRON_SPEED = 0.045
+// V formation: radial offset, vertical lift, trailing arc distance
+const SQUADRON_FORMATION = [
+  { radial: 0, lift: 0, trail: 0 },
+  { radial: -5.5, lift: 1.8, trail: 7.5 },
+  { radial: 5.5, lift: 1.8, trail: 7.5 },
+  { radial: -10.8, lift: -1.4, trail: 15.5 },
+  { radial: 10.8, lift: -1.4, trail: 15.5 }
+]
+const RAIDER_MIN_R = 128
+const RAIDER_MAX_R = 235
 
 // Saturn-like ring bands: inner/outer radius, rock count, size range, flatness
 const RING_BANDS = [
@@ -284,6 +307,240 @@ function makeRingTexture() {
   return tex
 }
 
+function makeSeededRandom(seed) {
+  let s = seed >>> 0
+  return () => {
+    s = (s + 0x6D2B79F5) >>> 0
+    let t = Math.imul(s ^ (s >>> 15), 1 | s)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+// Wispy nebula sprite: curved spine of soft colour puffs, dark dust lanes, tiny stars.
+function makeNebulaTexture(seed, palette) {
+  const size = 512
+  const c = document.createElement('canvas')
+  c.width = c.height = size
+  const ctx = c.getContext('2d')
+  const rnd = makeSeededRandom(seed)
+  const rgb = (col, a) => `rgba(${Math.round(col[0] * 255)},${Math.round(col[1] * 255)},${Math.round(col[2] * 255)},${a})`
+  const phase = seed * 0.37
+
+  ctx.globalCompositeOperation = 'lighter'
+  for (let i = 0; i < 28; i++) {
+    const t = i / 27
+    const x = size * (0.16 + 0.68 * t + Math.sin(t * 4.2 + phase) * 0.09)
+    const y = size * (0.5 + Math.sin(t * 3.1 + phase * 1.3) * 0.16 + Math.cos(t * 6.4 + phase) * 0.04)
+    const r = (42 + Math.sin(t * Math.PI) * 96) * (0.7 + rnd() * 0.55)
+    const col = palette[i % palette.length]
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, rgb(col, 0.11 + rnd() * 0.06))
+    g.addColorStop(0.45, rgb(col, 0.05))
+    g.addColorStop(1, rgb(col, 0))
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+  for (let i = 0; i < 12; i++) {
+    const t = 0.15 + rnd() * 0.7
+    const x = size * (0.18 + 0.64 * t + Math.sin(t * 4.2 + phase) * 0.09)
+    const y = size * (0.5 + Math.sin(t * 3.1 + phase * 1.3) * 0.16)
+    const r = 16 + rnd() * 34
+    const col = palette[Math.floor(rnd() * palette.length)]
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, rgb(col, 0.16))
+    g.addColorStop(1, rgb(col, 0))
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+
+  ctx.globalCompositeOperation = 'destination-out'
+  for (let i = 0; i < 9; i++) {
+    const t = 0.2 + rnd() * 0.6
+    const x = size * (0.18 + 0.64 * t + Math.sin(t * 4.2 + phase) * 0.09 + (rnd() - 0.5) * 0.08)
+    const y = size * (0.5 + Math.sin(t * 3.1 + phase * 1.3) * 0.16 + (rnd() - 0.5) * 0.16)
+    const r = 14 + rnd() * 30
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, 'rgba(0,0,0,0.32)')
+    g.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+
+  ctx.globalCompositeOperation = 'lighter'
+  for (let i = 0; i < 80; i++) {
+    const x = rnd() * size
+    const y = rnd() * size
+    const r = 0.5 + rnd() * 1.3
+    ctx.fillStyle = `rgba(235,242,255,${(0.25 + rnd() * 0.6).toFixed(3)})`
+    ctx.beginPath()
+    ctx.arc(x, y, r, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
+  return tex
+}
+
+// Outpost landing pad top: plate seams, hazard frame, painted circle/crosshair, scorch marks.
+function makeDeckTexture() {
+  const size = 512
+  const c = document.createElement('canvas')
+  c.width = c.height = size
+  const ctx = c.getContext('2d')
+  const rnd = makeSeededRandom(701)
+
+  ctx.fillStyle = '#4d5661'
+  ctx.fillRect(0, 0, size, size)
+  for (let i = 0; i < 28; i++) {
+    const x = rnd() * size
+    const y = rnd() * size
+    const r = 40 + rnd() * 100
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, rnd() > 0.5 ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.09)')
+    g.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+  for (let i = 0; i < 1800; i++) {
+    ctx.fillStyle = rnd() > 0.5 ? 'rgba(230,238,246,0.035)' : 'rgba(0,0,0,0.05)'
+    ctx.fillRect(rnd() * size, rnd() * size, 1 + rnd() * 2, 1 + rnd() * 2)
+  }
+
+  // plate seams + rivets
+  ctx.strokeStyle = 'rgba(15,19,24,0.55)'
+  ctx.lineWidth = 3
+  for (let p = 0; p <= size; p += 128) {
+    ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, size); ctx.stroke()
+    ctx.beginPath(); ctx.moveTo(0, p); ctx.lineTo(size, p); ctx.stroke()
+  }
+  ctx.fillStyle = 'rgba(12,15,20,0.6)'
+  for (let gy = 0; gy < 4; gy++) {
+    for (let gx = 0; gx < 4; gx++) {
+      for (const [ox, oy] of [[12, 12], [116, 12], [12, 116], [116, 116]]) {
+        ctx.beginPath()
+        ctx.arc(gx * 128 + ox, gy * 128 + oy, 2, 0, Math.PI * 2)
+        ctx.fill()
+      }
+    }
+  }
+
+  // hazard frame
+  const inset = 18
+  const band = 18
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(inset, inset, size - inset * 2, band)
+  ctx.rect(inset, size - inset - band, size - inset * 2, band)
+  ctx.rect(inset, inset + band, band, size - inset * 2 - band * 2)
+  ctx.rect(size - inset - band, inset + band, band, size - inset * 2 - band * 2)
+  ctx.clip()
+  for (let i = -10; i < 40; i++) {
+    ctx.fillStyle = i % 2 ? '#d2aa2e' : '#1e2329'
+    ctx.beginPath()
+    ctx.moveTo(i * 26, size)
+    ctx.lineTo(i * 26 + 26, size)
+    ctx.lineTo(i * 26 + 78, 0)
+    ctx.lineTo(i * 26 + 52, 0)
+    ctx.closePath()
+    ctx.fill()
+  }
+  ctx.restore()
+
+  // landing circle
+  const cx = size / 2, cy = size / 2, R = 166
+  ctx.strokeStyle = 'rgba(236,240,244,0.82)'
+  ctx.lineWidth = 7
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke()
+  ctx.strokeStyle = 'rgba(210,170,46,0.9)'
+  ctx.lineWidth = 4
+  ctx.setLineDash([26, 18])
+  ctx.beginPath(); ctx.arc(cx, cy, R - 22, 0, Math.PI * 2); ctx.stroke()
+  ctx.setLineDash([])
+  ctx.strokeStyle = 'rgba(236,240,244,0.55)'
+  ctx.lineWidth = 4
+  ctx.beginPath(); ctx.moveTo(cx - 110, cy); ctx.lineTo(cx + 110, cy); ctx.stroke()
+  ctx.beginPath(); ctx.moveTo(cx, cy - 110); ctx.lineTo(cx, cy + 110); ctx.stroke()
+  ctx.fillStyle = 'rgba(210,170,46,0.9)'
+  ctx.beginPath()
+  ctx.moveTo(cx, cy - 38); ctx.lineTo(cx + 24, cy); ctx.lineTo(cx, cy + 38); ctx.lineTo(cx - 24, cy)
+  ctx.closePath(); ctx.fill()
+  ctx.fillStyle = '#1b2026'
+  ctx.beginPath()
+  ctx.moveTo(cx, cy - 20); ctx.lineTo(cx + 11, cy); ctx.lineTo(cx, cy + 20); ctx.lineTo(cx - 11, cy)
+  ctx.closePath(); ctx.fill()
+
+  // stencil labels
+  ctx.fillStyle = 'rgba(238,243,248,0.8)'
+  ctx.font = 'bold 34px "Courier New", monospace'
+  ctx.textAlign = 'center'
+  ctx.fillText('K-7  LANDING PAD', cx, size - 58)
+  ctx.font = 'bold 22px "Courier New", monospace'
+  ctx.fillStyle = 'rgba(238,243,248,0.55)'
+  ctx.fillText('TERAN OUTPOST  //  BAY A', cx, 66)
+
+  // scorch + wear
+  for (let i = 0; i < 5; i++) {
+    const x = cx + (rnd() - 0.5) * R * 1.2
+    const y = cy + (rnd() - 0.5) * R * 1.2
+    const r = 22 + rnd() * 48
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r)
+    g.addColorStop(0, 'rgba(16,13,11,0.28)')
+    g.addColorStop(1, 'rgba(16,13,11,0)')
+    ctx.fillStyle = g
+    ctx.fillRect(x - r, y - r, r * 2, r * 2)
+  }
+  for (let i = 0; i < 24; i++) {
+    const x = rnd() * size, y = rnd() * size
+    ctx.strokeStyle = rnd() > 0.5 ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.18)'
+    ctx.lineWidth = 1 + rnd()
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + (rnd() - 0.5) * 50, y + (rnd() - 0.5) * 26); ctx.stroke()
+  }
+
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 8
+  return tex
+}
+
+// Lit window strip for the outpost tower (also used as emissive map).
+function makeWindowTexture() {
+  const w = 256, h = 128
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')
+  const rnd = makeSeededRandom(412)
+  ctx.fillStyle = '#101821'
+  ctx.fillRect(0, 0, w, h)
+  ctx.fillStyle = '#2a3440'
+  ctx.fillRect(8, 8, w -16, h -16)
+  const cw = 34, ch = 42, gapX = 8, gapY = 12
+  const startX = 14, startY = 16
+  for (let r = 0; r < 2; r++) {
+    for (let i = 0; i < 6; i++) {
+      const x = startX + i * (cw + gapX)
+      const y = startY + r * (ch + gapY)
+      const lit = rnd() > 0.28
+      const warm = rnd() > 0.45
+      ctx.fillStyle = lit ? (warm ? '#ffd28a' : '#a8dcff') : '#0b1118'
+      ctx.fillRect(x, y, cw, ch)
+      if (lit) {
+        ctx.fillStyle = 'rgba(255,255,255,0.45)'
+        ctx.fillRect(x + 4, y + 5, cw - 8, 5)
+        ctx.fillStyle = 'rgba(0,0,0,0.35)'
+        ctx.fillRect(x + cw / 2 - 1, y, 2, ch)
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
+  return tex
+}
+
 // ---------- planet shaders ----------
 
 const PLANET_VERT = /* glsl */ `
@@ -331,23 +588,103 @@ float fbm(vec3 p) {
 }
 void main() {
   vec3 n = normalize(vObjDir);
-  float cont = fbm(n * 2.3 + vec3(7.3));
-  float landMask = smoothstep(0.46, 0.53, cont);
-  vec3 ocean = vec3(0.085, 0.07, 0.06);
-  vec3 landA = vec3(0.40, 0.21, 0.12);
-  vec3 landB = vec3(0.56, 0.35, 0.21);
-  vec3 col = mix(ocean, mix(landA, landB, fbm(n * 5.0 + vec3(3.1))), landMask);
+  vec3 N = normalize(vNormalW);
+  vec3 L = normalize(uSunDir);
+  vec3 V = normalize(cameraPosition - vWorldPos);
+
+  float cont = fbm(n * 2.3 + vec3(7.3)) + 0.12 * fbm(n * 4.9 + vec3(1.7));
+  float landMask = smoothstep(0.50, 0.57, cont);
+  float elev = fbm(n * 5.2 + vec3(3.1));
+  float coastal = 1.0 - smoothstep(0.51, 0.62, cont + 0.02);
+
+  vec3 ocean = mix(vec3(0.012, 0.035, 0.075), vec3(0.045, 0.16, 0.18), coastal * 0.9);
+  vec3 land = mix(vec3(0.30, 0.145, 0.08), vec3(0.62, 0.38, 0.20), elev);
   float c = fbm(n * 5.5 + vec3(40.7));
   float pit = smoothstep(0.58, 0.68, c);
   float rim = smoothstep(0.53, 0.58, c) * (1.0 - pit);
-  col = mix(col, col * 0.5, pit * landMask);
-  col = mix(col, col * 1.35, rim * 0.3 * landMask);
-  float day = dot(normalize(vNormalW), normalize(uSunDir));
-  col *= 0.05 + 1.5 * smoothstep(-0.12, 0.42, day);
-  float night = 1.0 - smoothstep(-0.18, 0.12, day);
-  float lights = smoothstep(0.60, 0.72, fbm(n * 9.0 + vec3(21.5))) * landMask * night;
-  col += vec3(1.0, 0.58, 0.22) * lights * 0.85;
+  land = mix(land, land * 0.52, pit * 0.85);
+  land = mix(land, land * 1.35, rim * 0.3);
+
+  float polar = smoothstep(0.80, 0.94, abs(n.y) + 0.05 * (fbm(n * 9.0 + vec3(2.2)) - 0.5));
+  vec3 col = mix(ocean, land, landMask);
+  col = mix(col, vec3(0.78, 0.84, 0.90), polar * (0.55 + 0.35 * landMask));
+
+  float day = dot(N, L);
+  float daySmooth = smoothstep(-0.14, 0.38, day);
+  vec3 H = normalize(V + L);
+  float spec = pow(max(dot(N, H), 0.0), 64.0);
+  col += vec3(0.28, 0.48, 0.72) * spec * (1.0 - landMask) * (1.0 - polar) * daySmooth * 0.85;
+  col *= 0.035 + 1.05 * daySmooth;
+
+  float twilight = smoothstep(-0.22, 0.0, day) * (1.0 - smoothstep(0.0, 0.28, day));
+  col += vec3(0.55, 0.18, 0.06) * twilight * (0.18 + 0.28 * landMask);
+
+  float night = 1.0 - smoothstep(-0.2, 0.06, day);
+  float city = smoothstep(0.62, 0.74, fbm(n * 9.5 + vec3(21.5)));
+  float cityNoise = 0.55 + 0.45 * fbm(n * 24.0 + vec3(4.0));
+  float coastBias = mix(0.82, 1.15, 1.0 - smoothstep(0.0, 0.7, landMask));
+  float lights = city * landMask * night * cityNoise * coastBias * (1.0 - polar);
+  col += vec3(1.0, 0.58, 0.24) * lights * 0.95;
+
   gl_FragColor = vec4(col, 1.0);
+}
+`
+
+const CLOUD_VERT = /* glsl */ `
+varying vec3 vObjDir;
+varying vec3 vWorldPos;
+varying vec3 vNormalW;
+void main() {
+  vObjDir = normalize(position);
+  vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
+  vNormalW = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`
+
+const CLOUD_FRAG = /* glsl */ `
+uniform vec3 uSunDir;
+uniform float uTime;
+varying vec3 vObjDir;
+varying vec3 vWorldPos;
+varying vec3 vNormalW;
+float hash(vec3 p) {
+  p = fract(p * 0.3183099 + vec3(0.1));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float vnoise(vec3 x) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash(i + vec3(0.0, 0.0, 0.0)), hash(i + vec3(1.0, 0.0, 0.0)), f.x),
+        mix(hash(i + vec3(0.0, 1.0, 0.0)), hash(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+    mix(mix(hash(i + vec3(0.0, 0.0, 1.0)), hash(i + vec3(1.0, 0.0, 1.0)), f.x),
+        mix(hash(i + vec3(0.0, 1.0, 1.0)), hash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
+    f.z);
+}
+float fbm(vec3 p) {
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += a * vnoise(p);
+    p = p * 2.06 + vec3(7.7);
+    a *= 0.5;
+  }
+  return v;
+}
+void main() {
+  vec3 n = normalize(vObjDir);
+  float c1 = fbm(n * 3.1 + vec3(uTime * 0.6, 2.0, 5.0));
+  float c2 = fbm(n * 7.0 + vec3(5.0, uTime * 0.35, 1.0));
+  float cloud = smoothstep(0.50, 0.68, c1 + 0.35 * (c2 - 0.5));
+  float day = smoothstep(-0.2, 0.35, dot(normalize(vNormalW), normalize(uSunDir)));
+  float banding = 0.84 + 0.16 * sin(n.y * 18.0 + c1 * 8.0);
+  vec3 cloudCol = mix(vec3(0.24, 0.32, 0.46), vec3(1.0, 0.95, 0.88), day);
+  cloudCol *= 0.55 + 0.65 * day * banding;
+  float alpha = cloud * (0.10 + 0.62 * day);
+  gl_FragColor = vec4(cloudCol, alpha);
 }
 `
 
@@ -370,8 +707,71 @@ void main() {
   vec3 V = normalize(cameraPosition - vWorldPos);
   float f = pow(1.0 - abs(dot(V, normalize(vNormalW))), 3.0);
   vec3 fromPlanet = normalize(vWorldPos - uPlanetPos);
-  float sunSide = 0.45 + 0.55 * max(0.0, dot(fromPlanet, normalize(uSunDir)));
-  gl_FragColor = vec4(vec3(0.85, 0.45, 0.2) * f * sunSide, f);
+  float sunAmt = smoothstep(-0.35, 0.45, dot(fromPlanet, normalize(uSunDir)));
+  vec3 dayRim = vec3(1.05, 0.62, 0.30);
+  vec3 nightRim = vec3(0.16, 0.28, 0.55);
+  vec3 col = mix(nightRim, dayRim, sunAmt);
+  gl_FragColor = vec4(col * f * (0.35 + 0.85 * sunAmt), f * 0.9);
+}
+`
+
+const STAR_VERT = /* glsl */ `
+attribute float aSize;
+attribute vec3 aColor;
+attribute float aPhase;
+uniform float uTime;
+uniform float uPixelRatio;
+varying vec3 vColor;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float tw = 0.8 + 0.2 * sin(uTime * (0.35 + fract(aPhase) * 1.1) + aPhase * 23.0);
+  vColor = aColor * tw;
+  float dist = max(1.0, -mv.z);
+  gl_PointSize = clamp(aSize * uPixelRatio * (620.0 / dist), 1.0 * uPixelRatio, 10.0 * uPixelRatio);
+}
+`
+
+const STAR_FRAG = /* glsl */ `
+varying vec3 vColor;
+void main() {
+  vec2 p = gl_PointCoord - 0.5;
+  float d = length(p);
+  if (d > 0.5) discard;
+  float core = smoothstep(0.5, 0.0, d);
+  float glow = pow(core, 4.0);
+  float halo = pow(core, 1.6) * 0.25;
+  gl_FragColor = vec4(vColor * (glow * 1.9 + halo), 1.0);
+}
+`
+
+const TRAIL_VERT = /* glsl */ `
+attribute vec3 aColor;
+attribute float aSize;
+attribute float aAlpha;
+uniform float uScale;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = clamp(aSize * uScale / max(1.0, -mv.z), 1.0, 56.0);
+  vColor = aColor;
+  vAlpha = aAlpha;
+}
+`
+
+const TRAIL_FRAG = /* glsl */ `
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec2 p = gl_PointCoord - 0.5;
+  float d = length(p);
+  if (d > 0.5) discard;
+  float core = smoothstep(0.5, 0.0, d);
+  float a = pow(core, 1.8);
+  float hot = smoothstep(0.2, 0.0, d);
+  gl_FragColor = vec4(vColor * (a * 1.35 + hot * 0.7) * vAlpha, 1.0);
 }
 `
 
@@ -499,6 +899,10 @@ function makeShipKit(track) {
     return geo
   })()
   geos.decalPlane = new THREE.PlaneGeometry(0.82, 0.3)
+  geos.gunBarrel = new THREE.CylinderGeometry(0.05, 0.068, 0.85, 10)
+  geos.gunBarrel.rotateX(Math.PI / 2)
+  geos.gunTip = new THREE.CylinderGeometry(0.08, 0.08, 0.16, 10)
+  geos.gunTip.rotateX(Math.PI / 2)
   return { mats, geos }
 }
 
@@ -577,8 +981,26 @@ function makeDropship(kit) {
   add(geos.decalPlane, mats.decal, 0.612, 0.05, 0.32, 0, Math.PI / 2, 0)
   add(geos.decalPlane, mats.decal, -0.612, 0.05, 0.32, 0, -Math.PI / 2, 0)
 
+  // wingtip cannons + muzzle anchors (used by the outpost defence fire control)
+  const muzzles = []
+  const nozzles = []
+  for (const sx of [-1, 1]) {
+    const gx = sx * 1.48
+    add(new THREE.BoxGeometry(0.16, 0.11, 0.38), mats.dark, gx, -0.14, 0.18)
+    add(geos.gunBarrel, mats.dark, gx, -0.14, 0.32, 0, 0, 0)
+    add(geos.gunTip, mats.red, gx, -0.14, 0.79)
+    const muzzle = new THREE.Object3D()
+    muzzle.position.set(gx, -0.14, 0.9)
+    g.add(muzzle)
+    muzzles.push(muzzle)
+    const nozzle = new THREE.Object3D()
+    nozzle.position.set(sx * 1.0, 0.02, -1.58)
+    g.add(nozzle)
+    nozzles.push(nozzle)
+  }
+
   g.scale.setScalar(2.2)
-  return { group: g, engineMat, flameMat, flames, beaconMat }
+  return { group: g, engineMat, flameMat, flames, beaconMat, muzzles, nozzles }
 }
 
 // ---------- alien raiders (dropship gun targets) ----------
@@ -655,9 +1077,12 @@ function makeRaider(type, kit) {
   const engineMat = new THREE.MeshStandardMaterial({ color: 0x30180f, emissive: 0xff8844, emissiveIntensity: 1.3, roughness: 0.4 })
   const flameMat = new THREE.MeshBasicMaterial({ color: 0xffc088, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false })
   let beaconMat = null
+  let hullMat = null
 
   if (type === 'skiff') {
-    const { hull, dark, accent, glass } = kit.matsA
+    const { dark, accent, glass } = kit.matsA
+    const hull = kit.matsA.hull.clone()
+    hullMat = hull
     beaconMat = new THREE.MeshStandardMaterial({ color: 0x330806, emissive: 0xff3322, emissiveIntensity: 2 })
     // angular dart hull (built +Z forward)
     const hullGeo = new THREE.ExtrudeGeometry(skiffHullShape(), {
@@ -733,7 +1158,9 @@ function makeRaider(type, kit) {
     add(new THREE.SphereGeometry(0.045, 10, 8), beaconMat, 0, 1.42, -0.62)
     g.scale.setScalar(1.7)
   } else {
-    const { hull, dark, accent, eye } = kit.matsB
+    const { dark, accent, eye } = kit.matsB
+    const hull = kit.matsB.hull.clone()
+    hullMat = hull
     // faceted core + armor pods
     add(new THREE.IcosahedronGeometry(0.5, 3), hull, 0, 0, 0)
     add(new THREE.IcosahedronGeometry(0.34, 1), dark, 0, 0.02, 0.28)
@@ -794,7 +1221,7 @@ function makeRaider(type, kit) {
     }
     g.scale.setScalar(1.15)
   }
-  return { group: g, engineMat, flameMat, flames, beaconMat }
+  return { group: g, engineMat, flameMat, flames, beaconMat, hullMat, hullEmissiveBase: hullMat.emissiveIntensity }
 }
 
 // ---------- mobile suit (MS-01, outpost hover guard) ----------
@@ -1066,7 +1493,9 @@ function buildOutpost(track) {
   const contTexA = makePanelTexture({ base: '#8a4a38', hazard: true })
   const contTexB = makePanelTexture({ base: '#9a8a6a', label: 'C-07' })
   const decalTexO = makeDecalTexture('K-7', 'TERAN OUTPOST')
-  track.push(hullTex, solarTex, contTexA, contTexB, decalTexO)
+  const deckTex = makeDeckTexture()
+  const winTex = makeWindowTexture()
+  track.push(hullTex, solarTex, contTexA, contTexB, decalTexO, deckTex, winTex)
 
   const steelMat = new THREE.MeshStandardMaterial({ map: hullTex, bumpMap: hullTex, bumpScale: 0.015, roughness: 0.45, metalness: 0.5 })
   const steelLight = new THREE.MeshStandardMaterial({ color: 0xb9c2cc, roughness: 0.5, metalness: 0.4 })
@@ -1077,6 +1506,14 @@ function buildOutpost(track) {
   const contA = new THREE.MeshStandardMaterial({ map: contTexA, bumpMap: contTexA, bumpScale: 0.012, roughness: 0.6, metalness: 0.35 })
   const contB = new THREE.MeshStandardMaterial({ map: contTexB, bumpMap: contTexB, bumpScale: 0.012, roughness: 0.6, metalness: 0.35 })
   const decalMat = new THREE.MeshBasicMaterial({ map: decalTexO, transparent: true, depthWrite: false })
+  const deckMat = new THREE.MeshStandardMaterial({ map: deckTex, bumpMap: deckTex, bumpScale: 0.012, roughness: 0.62, metalness: 0.35 })
+  const windowMat = new THREE.MeshStandardMaterial({
+    map: winTex, emissiveMap: winTex, emissive: 0xffffff, emissiveIntensity: 0.9,
+    roughness: 0.35, metalness: 0.25
+  })
+  const stripAmber = new THREE.MeshStandardMaterial({ color: 0x3a2c14, emissive: 0xffaa33, emissiveIntensity: 1.4 })
+  const stripCyan = new THREE.MeshStandardMaterial({ color: 0x14282c, emissive: 0x66e0ff, emissiveIntensity: 1.4 })
+  const stationFlameMat = new THREE.MeshBasicMaterial({ color: 0x9fdcff, transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false })
 
   const core = new THREE.Mesh(new THREE.CylinderGeometry(4.5, 5.0, 0.6, 6), steelMat)
   g.add(core)
@@ -1099,6 +1536,34 @@ function buildOutpost(track) {
   const towerDecal = new THREE.Mesh(new THREE.PlaneGeometry(1.3, 0.48), decalMat)
   towerDecal.position.set(1.4, 1.5, 1.31)
   g.add(towerDecal)
+  // lit control-room windows: front, both sides, back
+  const winGeo = new THREE.PlaneGeometry(1.15, 0.4)
+  for (const [wx, wy, wz, ry] of [
+    [1.4, 2.15, 1.306, 0],
+    [0.696, 2.15, 0.6, -Math.PI / 2],
+    [2.104, 2.15, 0.6, Math.PI / 2],
+    [1.4, 2.15, -0.106, Math.PI]
+  ]) {
+    const win = new THREE.Mesh(winGeo, windowMat)
+    win.position.set(wx, wy, wz)
+    win.rotation.y = ry
+    g.add(win)
+  }
+  // hangar bay door on the deck front with warm light spill
+  const bayFrame = new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.66, 0.06), darkMat)
+  bayFrame.position.set(-1.05, 0.76, 1.32)
+  g.add(bayFrame)
+  const bayDoor = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.5, 0.035), steelLight)
+  bayDoor.position.set(-1.05, 0.74, 1.355)
+  g.add(bayDoor)
+  for (let i = 0; i < 4; i++) {
+    const slat = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.035, 0.045), i === 3 ? stripAmber : darkMat)
+    slat.position.set(-1.05, 0.55 + i * 0.1, 1.362)
+    g.add(slat)
+  }
+  const bayLight = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.05, 0.06), stripAmber)
+  bayLight.position.set(-1.05, 1.1, 1.36)
+  g.add(bayLight)
   const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 1.4, 6), steelLight)
   mast.position.set(1.4, 3.05, 0.6)
   g.add(mast)
@@ -1173,17 +1638,99 @@ function buildOutpost(track) {
   spire.position.set(0, 0.75, -4.15)
   g.add(spire)
 
+  // pipes feeding the deck from the tank rack
+  const pipeGeo = new THREE.CylinderGeometry(0.085, 0.085, 1.9, 10)
+  pipeGeo.rotateZ(Math.PI / 2)
+  const pipeA = new THREE.Mesh(pipeGeo, darkMat)
+  pipeA.position.set(-2.05, 0.8, 2.06)
+  const pipeB = new THREE.Mesh(pipeGeo, redMat)
+  pipeB.position.set(-2.2, 0.54, 1.48)
+  pipeB.scale.x = 0.88
+  const pipeElbowGeo = new THREE.SphereGeometry(0.105, 10, 8)
+  for (const [ex, ey, ez] of [[-2.95, 0.8, 2.06], [-1.15, 0.8, 2.06], [-3.04, 0.54, 1.48], [-1.36, 0.54, 1.48]]) {
+    const elbow = new THREE.Mesh(pipeElbowGeo, ey > 0.7 ? darkMat : redMat)
+    elbow.position.set(ex, ey, ez)
+    g.add(elbow)
+  }
+  g.add(pipeA, pipeB)
+
+  // cantilevered landing pad (Bay A) with truss underframe
+  const addStrut = (ax, ay, az, bx, by, bz, r, mat) => {
+    const a = new THREE.Vector3(ax, ay, az)
+    const b = new THREE.Vector3(bx, by, bz)
+    const dir = b.clone().sub(a)
+    const len = dir.length()
+    const strut = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 8), mat)
+    strut.position.copy(a).add(b).multiplyScalar(0.5)
+    strut.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize())
+    g.add(strut)
+    return strut
+  }
+  const padBase = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.16, 3.2), steelMat)
+  padBase.position.set(-0.15, 0.38, -6.35)
+  g.add(padBase)
+  const padTop = new THREE.Mesh(new THREE.PlaneGeometry(3.3, 3.1), deckMat)
+  padTop.rotation.x = -Math.PI / 2
+  padTop.position.set(-0.15, 0.466, -6.35)
+  g.add(padTop)
+  const padBridge = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.14, 0.75), steelLight)
+  padBridge.position.set(-0.15, 0.35, -4.55)
+  g.add(padBridge)
+  const padEdgeL = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 3.2), darkMat)
+  padEdgeL.position.set(-1.85, 0.45, -6.35)
+  const padEdgeR = padEdgeL.clone()
+  padEdgeR.position.x = 1.55
+  g.add(padEdgeL, padEdgeR)
+  const padRailGeo = new THREE.BoxGeometry(0.05, 0.34, 3.1)
+  const padRailL = new THREE.Mesh(padRailGeo, steelLight)
+  padRailL.position.set(-1.78, 0.68, -6.35)
+  const padRailR = padRailL.clone()
+  padRailR.position.x = 1.48
+  g.add(padRailL, padRailR)
+  for (const rx of [-1.2, 0.9]) {
+    const spine = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.14, 3.2), darkMat)
+    spine.position.set(rx, 0.24, -6.35)
+    g.add(spine)
+  }
+  for (const rz of [-5.2, -7.45]) {
+    const cross = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.12, 0.14), darkMat)
+    cross.position.set(-0.15, 0.245, rz)
+    g.add(cross)
+  }
+  addStrut(-0.9, 0.02, -3.55, -0.9, 0.27, -7.15, 0.075, darkMat)
+  addStrut(0.55, 0.02, -3.55, 0.55, 0.27, -7.15, 0.075, darkMat)
+
+  // station-keeping thruster pods under the hex rim
+  const thrusters = []
+  const thrusterPodGeo = new THREE.CylinderGeometry(0.14, 0.23, 0.36, 10)
+  const thrusterGlowGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.04, 10)
+  const thrusterFlameGeo = new THREE.ConeGeometry(0.12, 0.62, 8)
+  thrusterFlameGeo.rotateX(Math.PI)
+  thrusterFlameGeo.translate(0, -0.31, 0)
+  for (let k = 0; k < 6; k++) {
+    const a = ((30 + k * 60) * Math.PI) / 180
+    const px = Math.cos(a) * 4.15
+    const pz = Math.sin(a) * 4.15
+    const pod = new THREE.Mesh(thrusterPodGeo, darkMat)
+    pod.position.set(px, -0.48, pz)
+    const glowDisc = new THREE.Mesh(thrusterGlowGeo, stripCyan)
+    glowDisc.position.set(px, -0.68, pz)
+    const flame = new THREE.Mesh(thrusterFlameGeo, stationFlameMat)
+    flame.position.set(px, -0.72, pz)
+    flame.userData.phase = k * 1.7
+    g.add(pod, glowDisc, flame)
+    thrusters.push(flame)
+  }
+
   const ringPivot = new THREE.Group()
   ringPivot.rotation.x = 0.35
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(7.6, 0.28, 10, 64), steelMat)
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(OUTPOST_RING_R, 0.28, 10, 64), steelMat)
   ring.rotation.x = Math.PI / 2
   ringPivot.add(ring)
-  const stripAmber = new THREE.MeshStandardMaterial({ color: 0x3a2c14, emissive: 0xffaa33, emissiveIntensity: 1.4 })
-  const stripCyan = new THREE.MeshStandardMaterial({ color: 0x14282c, emissive: 0x66e0ff, emissiveIntensity: 1.4 })
   for (let k = 0; k < 12; k++) {
     const a = (k / 12) * Math.PI * 2
     const strip = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.14, 0.16), k % 2 ? stripAmber : stripCyan)
-    strip.position.set(Math.cos(a) * 7.6, 0.02, Math.sin(a) * 7.6)
+    strip.position.set(Math.cos(a) * OUTPOST_RING_R, 0.02, Math.sin(a) * OUTPOST_RING_R)
     strip.rotation.y = -a
     ringPivot.add(strip)
   }
@@ -1197,7 +1744,12 @@ function buildOutpost(track) {
     { pos: [1.4, 4.1, 0.6], color: 0xff5544 },
     { pos: [0, 1.3, -4.15], color: 0xffffff },
     { pos: [-1.7, 1.8, -3.6], color: 0x66e0ff },
-    { pos: [0.1, 1.8, -1.95], color: 0x66e0ff }
+    { pos: [0.1, 1.8, -1.95], color: 0x66e0ff },
+    { pos: [-1.7, 0.56, -4.9], color: 0xffaa33 },
+    { pos: [1.4, 0.56, -4.9], color: 0xffaa33 },
+    { pos: [-1.7, 0.56, -7.8], color: 0xffaa33 },
+    { pos: [1.4, 0.56, -7.8], color: 0xffaa33 },
+    { pos: [-0.15, 0.58, -7.86], color: 0xff5544 }
   ]
   for (const { pos, color } of blinkDefs) {
     const mat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, emissive: color, emissiveIntensity: 2 })
@@ -1207,25 +1759,31 @@ function buildOutpost(track) {
     blinkers.push(mat)
   }
 
-  const light = new THREE.PointLight(0x88ccff, 140, 80, 2)
+  const light = new THREE.PointLight(0x88ccff, 30, 68, 2)
   light.position.set(0, 2.5, 0)
   g.add(light)
 
-  g.position.set(55, 10, -50)
-  g.scale.setScalar(1.6)
-  return { group: g, ringPivot, blinkers, radar }
+  g.position.copy(OUTPOST_CENTER)
+  g.scale.setScalar(OUTPOST_SCALE)
+  return { group: g, ringPivot, blinkers, radar, solarPivot, thrusters, stationFlameMat }
 }
 
 // ---------- scene ----------
 
 export function useSpaceScene(containerRef) {
-  let renderer, scene, camera, orbit, frame, stopCameraMove
+  let renderer, scene, camera, orbit, frame, stopCameraMove, composer, bloomPass
   let disposed = false
+  let focusController = null
   const autoRotate = ref(true)
+  const focusKey = ref('overview')
   const texAssets = []
 
   function toggleAutoRotate() {
     autoRotate.value = !autoRotate.value
+  }
+
+  function focusOn(key) {
+    focusController?.(key)
   }
 
   function init() {
@@ -1238,7 +1796,7 @@ export function useSpaceScene(containerRef) {
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.15
+    renderer.toneMappingExposure = 1.08
     container.appendChild(renderer.domElement)
 
     scene = new THREE.Scene()
@@ -1254,10 +1812,23 @@ export function useSpaceScene(containerRef) {
     orbit.autoRotateSpeed = 0.12
     stopCameraMove = useCameraMove(camera, orbit, 50)
 
-    scene.add(new THREE.AmbientLight(0x1c2a3a, 0.8))
-    const sunLight = new THREE.DirectionalLight(0xffeedd, 1.25)
+    // ---- post-processing: HDR bloom + ACES/output pass ----
+    const dpr = Math.min(window.devicePixelRatio, 2)
+    composer = new EffectComposer(renderer)
+    composer.setPixelRatio(dpr)
+    composer.setSize(width, height)
+    composer.addPass(new RenderPass(scene, camera))
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.5, 0.55, 0.82)
+    composer.addPass(bloomPass)
+    composer.addPass(new OutputPass())
+
+    scene.add(new THREE.AmbientLight(0x1c2a3a, 0.72))
+    const sunLight = new THREE.DirectionalLight(0xffeedd, 1.3)
     sunLight.position.copy(SUN_DIR).multiplyScalar(100)
     scene.add(sunLight)
+    const fillLight = new THREE.DirectionalLight(0x5f7dff, 0.4)
+    fillLight.position.set(-SUN_DIR.x * 100, 48, -SUN_DIR.z * 100)
+    scene.add(fillLight)
 
     const starTex = makeRadialTexture(128, [
       [0, 'rgba(255,255,255,1)'],
@@ -1276,88 +1847,139 @@ export function useSpaceScene(containerRef) {
     ])
     texAssets.push(starTex, glowTex, blobTex)
 
-    // ---- star (faint distant) ----
-    const star = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: starTex, transparent: true, opacity: 0.95,
-      blending: THREE.AdditiveBlending, depthWrite: false
+    // ---- sun (aligned with SUN_DIR) + a distant pulsar ----
+    const sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTex, transparent: true, opacity: 1,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+      color: new THREE.Color().setRGB(2.0, 1.35, 0.7)
     }))
-    star.position.copy(STAR_POS)
-    star.scale.setScalar(11)
-    const starStreak = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: starTex, transparent: true, opacity: 0.22,
-      blending: THREE.AdditiveBlending, depthWrite: false, color: 0xffe8cc
+    sunGlow.position.copy(SUN_POS)
+    sunGlow.scale.setScalar(46)
+    const sunCore = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: starTex, transparent: true, opacity: 1,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+      color: new THREE.Color().setRGB(2.6, 2.15, 1.55)
     }))
-    starStreak.position.copy(STAR_POS)
-    starStreak.scale.set(42, 2.6, 1)
-    scene.add(star, starStreak)
+    sunCore.position.copy(SUN_POS)
+    sunCore.scale.setScalar(12)
+    scene.add(sunGlow, sunCore)
 
-    // ---- starfield base + galactic band + far galaxies ----
-    const starVerts = new Float32Array(3000 * 3)
-    for (let i = 0; i < 3000; i++) {
-      const v = new THREE.Vector3()
-        .randomDirection()
-        .multiplyScalar(200 + Math.random() * 500)
-      starVerts[i * 3] = v.x
-      starVerts[i * 3 + 1] = v.y
-      starVerts[i * 3 + 2] = v.z
+    const pulsar = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: starTex, transparent: true, opacity: 0.9,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+      color: new THREE.Color().setRGB(0.8, 1.0, 1.45)
+    }))
+    pulsar.position.copy(STAR_POS)
+    pulsar.scale.setScalar(8)
+    const pulsarStreak = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: starTex, transparent: true, opacity: 0.16,
+      blending: THREE.AdditiveBlending, depthWrite: false, color: 0xbfd8ff
+    }))
+    pulsarStreak.position.copy(STAR_POS)
+    pulsarStreak.scale.set(34, 1.8, 1)
+    scene.add(pulsar, pulsarStreak)
+
+    // ---- custom starfield: 3000 field stars + 2200 tilted galactic-band stars ----
+    const FIELD_STARS = 3000
+    const BAND_STARS = 2200
+    const starCount = FIELD_STARS + BAND_STARS
+    const starPos = new Float32Array(starCount * 3)
+    const starCol = new Float32Array(starCount * 3)
+    const starSize = new Float32Array(starCount)
+    const starPhase = new Float32Array(starCount)
+    const starPalette = [
+      [0.62, 0.76, 1.0],
+      [0.78, 0.88, 1.0],
+      [1.0, 1.0, 1.0],
+      [1.0, 0.9, 0.76],
+      [1.0, 0.68, 0.5]
+    ]
+    const bandTilt = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.5, 0, 0.2))
+    const tmpStar = new THREE.Vector3()
+    for (let i = 0; i < starCount; i++) {
+      const inBand = i >= FIELD_STARS
+      if (!inBand) {
+        tmpStar.randomDirection().multiplyScalar(320 + Math.random() * 620)
+      } else {
+        tmpStar.randomDirection().multiplyScalar(420 + Math.random() * 380)
+        tmpStar.y *= 0.11
+        tmpStar.applyQuaternion(bandTilt)
+      }
+      starPos[i * 3] = tmpStar.x
+      starPos[i * 3 + 1] = tmpStar.y
+      starPos[i * 3 + 2] = tmpStar.z
+      const palIdx = inBand ? [0, 1, 1, 2][Math.floor(Math.random() * 4)] : Math.floor(Math.random() * starPalette.length)
+      const c = starPalette[palIdx]
+      const rare = Math.random() < 0.06
+      const bright = (inBand ? 0.55 + Math.random() * 0.5 : 0.55 + Math.random() * 0.85) * (rare ? 1.7 : 1)
+      starCol[i * 3] = c[0] * bright
+      starCol[i * 3 + 1] = c[1] * bright
+      starCol[i * 3 + 2] = c[2] * bright
+      starSize[i] = inBand
+        ? 0.9 + Math.random() * 1.7
+        : 1.1 + Math.pow(Math.random(), 2.6) * 4.2 + (rare ? 1.4 : 0)
+      starPhase[i] = Math.random() * 10
     }
     const starGeo = new THREE.BufferGeometry()
-    starGeo.setAttribute('position', new THREE.BufferAttribute(starVerts, 3))
-    const starMat = new THREE.PointsMaterial({
-      color: 0xffffff, size: 0.55, transparent: true, opacity: 0.9,
-      blending: THREE.AdditiveBlending, depthWrite: false
+    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3))
+    starGeo.setAttribute('aColor', new THREE.BufferAttribute(starCol, 3))
+    starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSize, 1))
+    starGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhase, 1))
+    const starSkyMat = new THREE.ShaderMaterial({
+      vertexShader: STAR_VERT,
+      fragmentShader: STAR_FRAG,
+      uniforms: {
+        uTime: { value: 0 },
+        uPixelRatio: { value: dpr }
+      },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
     })
-    const starsBase = new THREE.Points(starGeo, starMat)
-    scene.add(starsBase)
+    const starSky = new THREE.Points(starGeo, starSkyMat)
+    starSky.frustumCulled = false
+    scene.add(starSky)
 
-    const bandVerts = new Float32Array(2000 * 3)
-    const bandTilt = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.5, 0, 0.2))
-    for (let i = 0; i < 2000; i++) {
-      const v = new THREE.Vector3()
-        .randomDirection()
-        .multiplyScalar(350 + Math.random() * 300)
-      v.y *= 0.12
-      v.applyQuaternion(bandTilt)
-      bandVerts[i * 3] = v.x
-      bandVerts[i * 3 + 1] = v.y
-      bandVerts[i * 3 + 2] = v.z
-    }
-    const bandGeo = new THREE.BufferGeometry()
-    bandGeo.setAttribute('position', new THREE.BufferAttribute(bandVerts, 3))
-    const bandMat = new THREE.PointsMaterial({
-      color: 0xbfd4ff, size: 0.7, transparent: true, opacity: 0.75,
-      blending: THREE.AdditiveBlending, depthWrite: false
-    })
-    const band = new THREE.Points(bandGeo, bandMat)
-    scene.add(band)
-
+    // ---- far galaxies (irregular wispy canvas sprites) ----
+    const galaxyPalettes = [
+      [[0.32, 0.45, 0.78], [0.62, 0.72, 1.0], [0.46, 0.34, 0.72]],
+      [[0.2, 0.48, 0.6], [0.62, 0.8, 0.95], [0.35, 0.38, 0.7]],
+      [[0.62, 0.38, 0.62], [0.8, 0.62, 0.8], [0.35, 0.4, 0.78]]
+    ]
     for (let i = 0; i < 3; i++) {
-      const galaxy = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: blobTex, color: 0x8899bb, transparent: true, opacity: 0.3,
+      const tex = makeNebulaTexture(910 + i * 23, galaxyPalettes[i])
+      texAssets.push(tex)
+      const mat = new THREE.SpriteMaterial({
+        map: tex, color: 0xffffff, transparent: true, opacity: 0.45,
         blending: THREE.AdditiveBlending, depthWrite: false
-      }))
-      galaxy.position
-        .copy(new THREE.Vector3().randomDirection())
-        .multiplyScalar(600 + Math.random() * 250)
-      galaxy.scale.set(24 + Math.random() * 12, 24 + Math.random() * 12, 1)
+      })
+      const galaxy = new THREE.Sprite(mat)
+      galaxy.position.copy(new THREE.Vector3().randomDirection()).multiplyScalar(620 + Math.random() * 230)
+      const gs = 48 + Math.random() * 34
+      galaxy.scale.set(gs * 1.2, gs * 0.8, 1)
+      mat.rotation = Math.random() * Math.PI * 2
       scene.add(galaxy)
     }
 
-    // ---- nebulae ----
+    // ---- nebulae (irregular wispy canvas textures) ----
     const nebulaMats = []
-    const nebulaColors = [0x3a2158, 0x163a3f, 0x2a1a4a, 0x402043, 0x14343a]
-    for (let i = 0; i < 8; i++) {
+    const nebulaPalettes = [
+      [[0.35, 0.16, 0.55], [0.58, 0.28, 0.72], [0.2, 0.4, 0.78]],
+      [[0.08, 0.36, 0.4], [0.2, 0.56, 0.52], [0.12, 0.3, 0.6]],
+      [[0.5, 0.2, 0.33], [0.72, 0.34, 0.3], [0.35, 0.2, 0.58]],
+      [[0.24, 0.26, 0.62], [0.4, 0.36, 0.82], [0.3, 0.56, 0.76]]
+    ]
+    for (let i = 0; i < 7; i++) {
+      const tex = makeNebulaTexture(101 + i * 37, nebulaPalettes[i % nebulaPalettes.length])
+      texAssets.push(tex)
       const mat = new THREE.SpriteMaterial({
-        map: blobTex, color: nebulaColors[i % nebulaColors.length],
-        transparent: true, opacity: 0.08 + Math.random() * 0.05,
+        map: tex, color: 0xffffff, transparent: true, opacity: 0.3 + Math.random() * 0.16,
         blending: THREE.AdditiveBlending, depthWrite: false
       })
       const nebula = new THREE.Sprite(mat)
-      nebula.position
-        .copy(new THREE.Vector3().randomDirection())
-        .multiplyScalar(320 + Math.random() * 180)
-      const s = 35 + Math.random() * 35
-      nebula.scale.set(s, s, 1)
+      nebula.position.copy(new THREE.Vector3().randomDirection()).multiplyScalar(380 + Math.random() * 260)
+      const s = 110 + Math.random() * 110
+      nebula.scale.set(s * (1.0 + Math.random() * 0.45), s * (0.68 + Math.random() * 0.3), 1)
       nebula.material.rotation = Math.random() * Math.PI * 2
       scene.add(nebula)
       nebulaMats.push(mat)
@@ -1373,6 +1995,21 @@ export function useSpaceScene(containerRef) {
     const planet = new THREE.Mesh(new THREE.SphereGeometry(PLANET_R, 96, 64), planetMat)
     planet.position.copy(PLANET_POS)
     scene.add(planet)
+
+    const cloudMat = new THREE.ShaderMaterial({
+      vertexShader: CLOUD_VERT,
+      fragmentShader: CLOUD_FRAG,
+      uniforms: {
+        uSunDir: { value: sunDir },
+        uTime: { value: 0 }
+      },
+      transparent: true,
+      depthWrite: false
+    })
+    const clouds = new THREE.Mesh(new THREE.SphereGeometry(PLANET_R * 1.018, 96, 64), cloudMat)
+    clouds.position.copy(PLANET_POS)
+    clouds.rotation.y = 1.1
+    scene.add(clouds)
 
     const rimMat = new THREE.ShaderMaterial({
       vertexShader: RIM_VERT,
@@ -1481,39 +2118,129 @@ export function useSpaceScene(containerRef) {
       }
     }
 
-    // ---- teran outpost ----
+    // ---- exhaust particle trails (single additive Points draw call) ----
+    const TRAIL_MAX = 340
+    const trailPos = new Float32Array(TRAIL_MAX * 3)
+    const trailCol = new Float32Array(TRAIL_MAX * 3)
+    const trailSize = new Float32Array(TRAIL_MAX)
+    const trailAlpha = new Float32Array(TRAIL_MAX)
+    const trailGeo = new THREE.BufferGeometry()
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPos, 3))
+    trailGeo.setAttribute('aColor', new THREE.BufferAttribute(trailCol, 3))
+    trailGeo.setAttribute('aSize', new THREE.BufferAttribute(trailSize, 1))
+    trailGeo.setAttribute('aAlpha', new THREE.BufferAttribute(trailAlpha, 1))
+    const trailMat = new THREE.ShaderMaterial({
+      vertexShader: TRAIL_VERT,
+      fragmentShader: TRAIL_FRAG,
+      uniforms: {
+        uScale: { value: (height * dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(55 / 2))) }
+      },
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
+    const trailPoints = new THREE.Points(trailGeo, trailMat)
+    trailPoints.frustumCulled = false
+    scene.add(trailPoints)
+    const trailItems = []
+    let trailCursor = 0
+    for (let i = 0; i < TRAIL_MAX; i++) {
+      trailItems.push({ vel: new THREE.Vector3(), life: 0, max: 1, r: 1, g: 1, b: 1, size: 0.3 })
+    }
+    function emitTrail(pos, dir, speed, r, g, b, size, life) {
+      const idx = trailCursor++ % TRAIL_MAX
+      const it = trailItems[idx]
+      trailPos[idx * 3] = pos.x + (Math.random() - 0.5) * 0.25
+      trailPos[idx * 3 + 1] = pos.y + (Math.random() - 0.5) * 0.25
+      trailPos[idx * 3 + 2] = pos.z + (Math.random() - 0.5) * 0.25
+      it.vel.copy(dir).multiplyScalar(speed * (0.65 + Math.random() * 0.5))
+      it.vel.x += (Math.random() - 0.5) * 0.9
+      it.vel.y += (Math.random() - 0.5) * 0.9
+      it.vel.z += (Math.random() - 0.5) * 0.9
+      it.life = it.max = life
+      it.r = r
+      it.g = g
+      it.b = b
+      it.size = size
+    }
+    function updateTrails(delta) {
+      const drag = Math.max(0, 1 - delta * 1.6)
+      for (let i = 0; i < TRAIL_MAX; i++) {
+        const it = trailItems[i]
+        if (it.life > 0) {
+          it.life = Math.max(0, it.life - delta)
+          trailPos[i * 3] += it.vel.x * delta
+          trailPos[i * 3 + 1] += it.vel.y * delta
+          trailPos[i * 3 + 2] += it.vel.z * delta
+          it.vel.multiplyScalar(drag)
+        }
+        const f = it.max > 0 ? it.life / it.max : 0
+        trailAlpha[i] = f * f
+        trailCol[i * 3] = it.r
+        trailCol[i * 3 + 1] = it.g
+        trailCol[i * 3 + 2] = it.b
+        trailSize[i] = it.size * (0.55 + 0.75 * f)
+      }
+      trailGeo.attributes.position.needsUpdate = true
+      trailGeo.attributes.aColor.needsUpdate = true
+      trailGeo.attributes.aSize.needsUpdate = true
+      trailGeo.attributes.aAlpha.needsUpdate = true
+    }
+
+    // ---- outpost + mobile suit + squadron share a drifting station frame ----
+    const _outCenter = new THREE.Vector3()
+    function outpostCenterAt(elapsed, out) {
+      out.set(
+        OUTPOST_CENTER.x + Math.sin(elapsed * 0.017) * 4,
+        OUTPOST_CENTER.y + Math.sin(elapsed * 0.023) * 2,
+        OUTPOST_CENTER.z + Math.cos(elapsed * 0.017) * 4
+      )
+      return out
+    }
+
     const outpost = buildOutpost(texAssets)
     scene.add(outpost.group)
-    function updateOutpost(elapsed) {
-      outpost.group.position.set(
-        55 + Math.sin(elapsed * 0.017) * 4,
-        10 + Math.sin(elapsed * 0.023) * 2,
-        -50 + Math.cos(elapsed * 0.017) * 4
-      )
+    function updateOutpost(elapsed, delta) {
+      outpostCenterAt(elapsed, _outCenter)
+      outpost.group.position.copy(_outCenter)
       outpost.group.rotation.y = Math.sin(elapsed * 0.01) * 0.4
-      outpost.ringPivot.rotation.y += 0.05 * CLOCK_DELTA
-      outpost.radar.rotation.y += 1.1 * CLOCK_DELTA
+      outpost.ringPivot.rotation.y += 0.05 * delta
+      outpost.radar.rotation.y += 1.1 * delta
+      outpost.solarPivot.rotation.x = 0.3 + Math.sin(elapsed * 0.11) * 0.08
+      outpost.solarPivot.rotation.z = -0.25 + Math.sin(elapsed * 0.07 + 1.2) * 0.07
+      outpost.stationFlameMat.opacity = 0.42 + 0.24 * (0.5 + 0.5 * Math.sin(elapsed * 8.5))
+      for (const flame of outpost.thrusters) {
+        flame.scale.set(1, 0.7 + 0.55 * (0.5 + 0.5 * Math.sin(elapsed * 12 + flame.userData.phase)), 1)
+      }
       for (let i = 0; i < outpost.blinkers.length; i++) {
         outpost.blinkers[i].emissiveIntensity = 0.4 + 1.8 * Math.pow(Math.max(0, Math.sin(elapsed * 2 + i * 1.7)), 3)
       }
     }
 
-    // ---- mobile suit (MS-01): slow patrol ellipse around the outpost ----
+    // ---- mobile suit (MS-01): patrol orbit safely outside the station ring ----
     const ms = makeMobileSuit(texAssets)
+    ms.trailAcc = 0
+    ms.trailIdx = 0
+    const msFill = new THREE.PointLight(0x8fd8ff, 16, 18, 2)
+    msFill.position.set(1.8, 4.8, 6)
+    ms.group.add(msFill)
     scene.add(ms.group)
     const _msPos = new THREE.Vector3()
     const _msTan = new THREE.Vector3()
-    function updateMobileSuit(elapsed) {
-      const a = elapsed * 0.055
+    const _msExhaustPos = new THREE.Vector3()
+    const _msExhaustDir = new THREE.Vector3()
+    function updateMobileSuit(elapsed, delta) {
+      const a = elapsed * 0.06
+      outpostCenterAt(elapsed, _outCenter)
       _msPos.set(
-        55 + Math.sin(elapsed * 0.017) * 4 + Math.cos(a) * 12,
-        10 + Math.sin(elapsed * 0.023) * 2 + 2.5 + Math.sin(elapsed * 0.4) * 1.2,
-        -50 + Math.cos(elapsed * 0.017) * 4 + Math.sin(a) * 12
+        _outCenter.x + Math.cos(a) * MS_ORBIT_R,
+        _outCenter.y + 3.4 + Math.sin(elapsed * 0.4) * 1.1,
+        _outCenter.z + Math.sin(a) * MS_ORBIT_R
       )
       _msTan.set(-Math.sin(a), 0, Math.cos(a))
       ms.group.position.copy(_msPos)
       ms.group.lookAt(_msPos.x + _msTan.x, _msPos.y, _msPos.z + _msTan.z)
-      ms.group.rotateZ(Math.sin(elapsed * 0.3) * 0.03)
+      ms.group.rotateZ(0.04 + Math.sin(elapsed * 0.3) * 0.035)
       ms.head.rotation.y = Math.sin(elapsed * 0.21) * 0.45
       ms.head.rotation.x = Math.sin(elapsed * 0.13) * 0.1
       ms.flameMat.opacity = 0.45 + 0.35 * (0.5 + 0.5 * Math.sin(elapsed * 15))
@@ -1523,54 +2250,73 @@ export function useSpaceScene(containerRef) {
       ms.eyeMat.emissiveIntensity = 1.8 + 0.5 * Math.sin(elapsed * 2.4)
       ms.ventMat.emissiveIntensity = 0.9 + 0.6 * (0.5 + 0.5 * Math.sin(elapsed * 1.7))
       ms.glowCyan.emissiveIntensity = 1.2 + 0.6 * (0.5 + 0.5 * Math.sin(elapsed * 9))
+
+      ms.trailAcc = (ms.trailAcc || 0) + delta * 11
+      _msExhaustDir.set(0, 0, -1).applyQuaternion(ms.group.quaternion)
+      while (ms.trailAcc >= 1) {
+        ms.trailAcc -= 1
+        const f = ms.flames[ms.trailIdx++ % ms.flames.length]
+        f.getWorldPosition(_msExhaustPos)
+        emitTrail(_msExhaustPos, _msExhaustDir, 2.2, 0.32, 0.78, 1.3, 0.22 + Math.random() * 0.13, 0.45 + Math.random() * 0.35)
+      }
     }
 
-    // ---- dropship squadron ----
+    // ---- dropship squadron: V formation on a ring-free outer patrol lane ----
     const shipKit = makeShipKit(texAssets)
     const ships = []
     for (let i = 0; i < 5; i++) {
       const ship = makeDropship(shipKit)
       scene.add(ship.group)
-      ships.push({ group: ship.group, engineMat: ship.engineMat, flameMat: ship.flameMat, flames: ship.flames, beaconMat: ship.beaconMat, fwd: new THREE.Vector3(0, 0, 1) })
+      ships.push({
+        group: ship.group, engineMat: ship.engineMat, flameMat: ship.flameMat,
+        flames: ship.flames, beaconMat: ship.beaconMat, muzzles: ship.muzzles, nozzles: ship.nozzles,
+        fwd: new THREE.Vector3(0, 0, 1), trailAcc: 0, trailIdx: 0, gunIdx: 0, phase: i * 1.37
+      })
     }
     const _shipPos = new THREE.Vector3()
+    const _shipTan = new THREE.Vector3()
     const _shipNext = new THREE.Vector3()
-    function shipLanePos(elapsed, slot, aOut, posOut) {
-      const a = elapsed * 0.05 - slot * 0.5
-      const rx = 62 - slot * 1.6
-      const rz = 56 - slot * 1.4
-      const y = -5 + slot * 2.3 + Math.sin(elapsed * 0.25 + slot * 0.9) * 1.2
-      aOut.value = a
+    const _shipAnchor = new THREE.Vector3()
+    const _shipBackDir = new THREE.Vector3()
+    function shipLanePos(elapsed, slot, posOut, tanOut) {
+      const f = SQUADRON_FORMATION[slot]
+      const rx = SQUADRON_RX + f.radial
+      const rz = SQUADRON_RZ + f.radial
+      const avgR = (rx + rz) * 0.5
+      const a = elapsed * SQUADRON_SPEED - f.trail / avgR
+      const y = -3 + f.lift + Math.sin(elapsed * 0.25 + slot * 1.1) * 0.8
       posOut.set(
         PLANET_POS.x + Math.cos(a) * rx,
         PLANET_POS.y + y,
         PLANET_POS.z + Math.sin(a) * rz
       )
+      tanOut.set(-Math.sin(a) * rx, 0, Math.cos(a) * rz).normalize()
       return posOut
     }
-    const _a = { value: 0 }
     function updateSquadron(elapsed, delta) {
       for (let i = 0; i < ships.length; i++) {
         const ship = ships[i]
-        shipLanePos(elapsed, i, _a, _shipPos)
-        const a2 = _a.value + 0.03
-        const rx2 = 62 - i * 1.6
-        const rz2 = 56 - i * 1.4
-        _shipNext.set(
-          PLANET_POS.x + Math.cos(a2) * rx2,
-          _shipPos.y,
-          PLANET_POS.z + Math.sin(a2) * rz2
-        )
+        shipLanePos(elapsed, i, _shipPos, _shipTan)
+        _shipNext.copy(_shipPos).add(_shipTan)
         ship.group.position.copy(_shipPos)
         ship.group.lookAt(_shipNext)
         ship.group.rotateZ(-(0.22 + 0.12 * Math.sin(elapsed * 0.4 + i * 1.3)))
-        ship.fwd.subVectors(_shipNext, _shipPos).normalize()
+        ship.fwd.copy(_shipTan)
         ship.engineMat.emissiveIntensity = 0.9 + Math.sin(elapsed * 11 + i * 1.7) * 0.35
         for (const f of ship.flames) {
           f.scale.set(1, 1, 0.7 + 0.45 * (0.5 + 0.5 * Math.sin(elapsed * 13 + i * 1.7)))
         }
         ship.flameMat.opacity = 0.5 + 0.3 * (0.5 + 0.5 * Math.sin(elapsed * 17 + i * 2.3))
         ship.beaconMat.emissiveIntensity = 0.15 + 2.0 * Math.pow(Math.max(0, Math.sin(elapsed * 2.2 + i * 1.1)), 6)
+
+        ship.trailAcc += delta * 16
+        _shipBackDir.copy(ship.fwd).negate()
+        while (ship.trailAcc >= 1) {
+          ship.trailAcc -= 1
+          const nozzle = ship.nozzles[ship.trailIdx++ % ship.nozzles.length]
+          nozzle.getWorldPosition(_shipAnchor)
+          emitTrail(_shipAnchor, _shipBackDir, 3.2, 0.3, 0.74, 1.35, 0.26 + Math.random() * 0.14, 0.55 + Math.random() * 0.45)
+        }
       }
     }
 
@@ -1580,7 +2326,7 @@ export function useSpaceScene(containerRef) {
     function spawnRaider(type) {
       const raider = makeRaider(type, raiderKit)
       const isA = type === 'skiff'
-      const homeRadius = isA ? 78 + Math.random() * 28 : 95 + Math.random() * 35
+      const homeRadius = isA ? 140 + Math.random() * 28 : 164 + Math.random() * 36
       const az = Math.random() * Math.PI * 2
       const el = (Math.random() - 0.5) * 0.7
       const pos = new THREE.Vector3(
@@ -1611,7 +2357,9 @@ export function useSpaceScene(containerRef) {
         p2: Math.random() * Math.PI * 2,
         p3: Math.random() * Math.PI * 2,
         bank: 0,
-        engineMat: raider.engineMat, flameMat: raider.flameMat, flames: raider.flames, beaconMat: raider.beaconMat
+        engineMat: raider.engineMat, flameMat: raider.flameMat, flames: raider.flames, beaconMat: raider.beaconMat,
+        hullMat: raider.hullMat, hullEmissiveBase: raider.hullEmissiveBase,
+        hitFlash: 0, trailAcc: 0, trailIdx: 0
       })
     }
     for (let i = 0; i < 3; i++) spawnRaider('skiff')
@@ -1636,6 +2384,15 @@ export function useSpaceScene(containerRef) {
         const o = _ro.copy(r.heading)
         r.heading.lerp(_rw, 1 - Math.exp(-delta * 0.8)).normalize()
         r.pos.addScaledVector(r.heading, r.speed * delta)
+        // hard radial corridor: keep raiders outside the squadron lane
+        _rc.copy(r.pos).sub(PLANET_POS)
+        const rad = _rc.length()
+        if (rad < RAIDER_MIN_R || rad > RAIDER_MAX_R) {
+          const targetR = THREE.MathUtils.clamp(rad, RAIDER_MIN_R, RAIDER_MAX_R)
+          _rc.multiplyScalar(1 / Math.max(rad, 1e-4))
+          r.pos.copy(PLANET_POS).addScaledVector(_rc, targetR)
+          r.heading.addScaledVector(_rc, rad < targetR ? 0.25 : -0.25).normalize()
+        }
         // bank into the turn from the signed yaw rate
         _rcr.crossVectors(o, r.heading)
         const ang = o.angleTo(r.heading)
@@ -1651,84 +2408,190 @@ export function useSpaceScene(containerRef) {
         }
         r.flameMat.opacity = 0.5 + 0.3 * (0.5 + 0.5 * Math.sin(elapsed * 18 + r.p3))
         if (r.beaconMat) r.beaconMat.emissiveIntensity = 0.15 + 2.0 * Math.pow(Math.max(0, Math.sin(elapsed * 2.4 + r.p1)), 6)
+
+        r.hitFlash = Math.max(0, r.hitFlash - delta * 2.4)
+        r.hullMat.emissiveIntensity = r.hullEmissiveBase + r.hitFlash * 2.6
+
+        r.trailAcc += delta * 10
+        _rf.copy(r.heading).negate()
+        while (r.trailAcc >= 1) {
+          r.trailAcc -= 1
+          const f = r.flames[r.trailIdx++ % r.flames.length]
+          f.getWorldPosition(_rc)
+          emitTrail(_rc, _rf, 1.8, 1.45, 0.52, 0.2, 0.22 + Math.random() * 0.13, 0.4 + Math.random() * 0.35)
+        }
       }
     }
 
     // ---- laser bolts ----
     const UP = new THREE.Vector3(0, 1, 0)
     const bolts = []
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       const mesh = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.16, 0.16, 2.8, 6),
+        new THREE.CylinderGeometry(0.15, 0.15, 3.0, 6),
         new THREE.MeshBasicMaterial({
-          color: 0x8dffe0, transparent: true, opacity: 1,
+          color: new THREE.Color().setRGB(0.62, 1.85, 1.6), transparent: true, opacity: 1,
           blending: THREE.AdditiveBlending, depthWrite: false
         })
       )
       mesh.visible = false
       scene.add(mesh)
       bolts.push({
-        mesh, pos: new THREE.Vector3(), dir: new THREE.Vector3(),
-        target: new THREE.Vector3(), raider: null, life: 0, active: false
+        mesh, pos: new THREE.Vector3(), prev: new THREE.Vector3(), dir: new THREE.Vector3(),
+        target: new THREE.Vector3(), raider: null, life: 0, speed: 110, active: false
       })
     }
-    let boltTimer = 1.0
+    const muzzleFlashes = []
+    for (let i = 0; i < 6; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: glowTex, transparent: true, opacity: 1,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        color: new THREE.Color().setRGB(0.55, 1.8, 1.5)
+      })
+      const sprite = new THREE.Sprite(mat)
+      sprite.visible = false
+      scene.add(sprite)
+      muzzleFlashes.push({ sprite, mat, life: 0, max: 0.09 })
+    }
+    let muzzleCursor = 0
+    let gunShipCursor = 0
+    let boltTimer = 0.9
+    const _boltAim = new THREE.Vector3()
+    const _boltDir = new THREE.Vector3()
+    const _boltSeg = new THREE.Vector3()
+    const _boltToT = new THREE.Vector3()
+    const _boltClosest = new THREE.Vector3()
+    function spawnMuzzleFlash(pos, dir) {
+      const f = muzzleFlashes[muzzleCursor++ % muzzleFlashes.length]
+      f.sprite.position.copy(pos).addScaledVector(dir, 0.4)
+      f.sprite.scale.setScalar(2.4)
+      f.mat.opacity = 1
+      f.life = f.max
+      f.sprite.visible = true
+    }
     function fireBolt(elapsed) {
       const b = bolts.find((x) => !x.active)
       if (!b) return
-      const ship = ships[Math.floor(Math.random() * ships.length)]
-      b.pos.copy(ship.group.position).addScaledVector(ship.fwd, 6.0)
-      // aim at the nearest raider; fall back to a belt rock
+      const ship = ships[gunShipCursor++ % ships.length]
+      const muzzle = ship.muzzles[ship.gunIdx++ % ship.muzzles.length]
+      muzzle.getWorldPosition(b.pos)
+      // aim at the raider nearest the shooter; fall back to a belt rock
       let best = null, bd = Infinity
       for (const r of raiders) {
-        const d = r.pos.distanceTo(b.pos)
+        const d = r.pos.distanceTo(ship.group.position)
         if (d < bd) { bd = d; best = r }
       }
       b.raider = best
-      if (best) b.target.copy(best.pos)
-      else beltRockWorld(elapsed, Math.floor(Math.random() * beltData.length), b.target)
+      b.life = 0
+      b.speed = 110
+      if (best) {
+        const lead = b.pos.distanceTo(best.pos) / b.speed
+        b.target.copy(best.pos).addScaledVector(best.heading, best.speed * lead * 0.9)
+      } else {
+        beltRockWorld(elapsed, Math.floor(Math.random() * beltData.length), b.target)
+      }
       b.dir.subVectors(b.target, b.pos).normalize()
       b.mesh.position.copy(b.pos)
       b.mesh.quaternion.setFromUnitVectors(UP, b.dir)
-      b.life = 0
       b.active = true
       b.mesh.visible = true
+      spawnMuzzleFlash(b.pos, b.dir)
     }
     function updateBolts(elapsed, delta) {
       boltTimer -= delta
       if (boltTimer <= 0) {
         fireBolt(elapsed)
-        boltTimer = 1.2 + Math.random() * 1.3
+        boltTimer = 0.85 + Math.random() * 1.1
+      }
+      for (const f of muzzleFlashes) {
+        if (f.life <= 0) continue
+        f.life = Math.max(0, f.life - delta)
+        const k = f.life / f.max
+        f.sprite.scale.setScalar(2.4 + (1 - k) * 2.2)
+        f.mat.opacity = k
+        if (f.life <= 0) f.sprite.visible = false
       }
       for (const b of bolts) {
         if (!b.active) continue
-        if (b.raider) b.target.copy(b.raider.pos)
-        b.pos.addScaledVector(b.dir, 90 * delta)
+        if (b.raider) {
+          // light homing: keep re-leading the moving raider so shots converge
+          const leadT = b.pos.distanceTo(b.raider.pos) / b.speed
+          _boltAim.copy(b.raider.pos).addScaledVector(b.raider.heading, b.raider.speed * leadT * 0.9)
+          _boltDir.subVectors(_boltAim, b.pos)
+          const d = _boltDir.length()
+          if (d > 1e-4) {
+            _boltDir.multiplyScalar(1 / d)
+            b.dir.lerp(_boltDir, Math.min(1, delta * 4.5)).normalize()
+            b.mesh.quaternion.setFromUnitVectors(UP, b.dir)
+          }
+          b.target.copy(b.raider.pos)
+        }
+        b.prev.copy(b.pos)
+        b.pos.addScaledVector(b.dir, b.speed * delta)
         b.life += delta
         b.mesh.position.copy(b.pos)
-        if (b.pos.distanceTo(b.target) < 2 || b.life > 2.2) {
+
+        if (b.raider) {
+          // swept closest approach on this frame's segment (no tunneling at low FPS)
+          _boltSeg.subVectors(b.pos, b.prev)
+          _boltToT.subVectors(b.raider.pos, b.prev)
+          const segLenSq = _boltSeg.lengthSq()
+          const t = THREE.MathUtils.clamp(_boltToT.dot(_boltSeg) / Math.max(segLenSq, 1e-6), 0, 1)
+          _boltClosest.copy(b.prev).addScaledVector(_boltSeg, t)
+          if (_boltClosest.distanceToSquared(b.raider.pos) < 9) {
+            spawnExplosion(_boltClosest)
+            b.raider.hitFlash = 1
+            b.active = false
+            b.mesh.visible = false
+            continue
+          }
+        } else if (b.pos.distanceTo(b.target) < 3.2) {
           spawnExplosion(b.pos)
+          b.active = false
+          b.mesh.visible = false
+          continue
+        }
+        if (b.life > 1.8) {
           b.active = false
           b.mesh.visible = false
         }
       }
     }
 
-    // ---- explosions (fireball sprite + spark points) ----
+    // ---- explosions (fireball + shock halo + smoke puff + spark points) ----
     const explosions = []
-    const SPARKS = 12
-    for (let i = 0; i < 6; i++) {
+    const SPARKS = 16
+    for (let i = 0; i < 8; i++) {
       const spriteMat = new THREE.SpriteMaterial({
         map: glowTex, transparent: true, opacity: 0.95,
-        blending: THREE.AdditiveBlending, depthWrite: false, color: 0xffa050
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        color: new THREE.Color().setRGB(2.2, 1.15, 0.5)
       })
       const sprite = new THREE.Sprite(spriteMat)
       sprite.visible = false
       scene.add(sprite)
+
+      const haloMat = new THREE.SpriteMaterial({
+        map: glowTex, transparent: true, opacity: 0.8,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        color: new THREE.Color().setRGB(1.35, 1.65, 2.15)
+      })
+      const halo = new THREE.Sprite(haloMat)
+      halo.visible = false
+      scene.add(halo)
+
+      const smokeMat = new THREE.SpriteMaterial({
+        map: blobTex, transparent: true, opacity: 0.34,
+        depthWrite: false, color: 0x35251c
+      })
+      const smoke = new THREE.Sprite(smokeMat)
+      smoke.visible = false
+      scene.add(smoke)
+
       const sparkGeo = new THREE.BufferGeometry()
       sparkGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(SPARKS * 3), 3))
       const sparkMat = new THREE.PointsMaterial({
-        color: 0xffcc88, size: 0.8, transparent: true, opacity: 1,
+        color: new THREE.Color().setRGB(2.1, 1.25, 0.55), size: 0.8, transparent: true, opacity: 1,
         blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true
       })
       const pts = new THREE.Points(sparkGeo, sparkMat)
@@ -1736,7 +2599,10 @@ export function useSpaceScene(containerRef) {
       scene.add(pts)
       const vels = []
       for (let s = 0; s < SPARKS; s++) vels.push(new THREE.Vector3())
-      explosions.push({ sprite, spriteMat, pts, sparkMat, vels, center: new THREE.Vector3(), life: 1, active: false })
+      explosions.push({
+        sprite, spriteMat, halo, haloMat, smoke, smokeMat, pts, sparkMat, vels,
+        center: new THREE.Vector3(), life: 1, active: false
+      })
     }
     function spawnExplosion(pos) {
       const e = explosions.find((x) => !x.active)
@@ -1745,41 +2611,187 @@ export function useSpaceScene(containerRef) {
       e.life = 0
       e.center.copy(pos)
       e.sprite.position.copy(pos)
-      e.sprite.scale.setScalar(0.6)
+      e.sprite.scale.setScalar(0.7)
       e.spriteMat.opacity = 0.95
+      e.halo.position.copy(pos)
+      e.halo.scale.setScalar(1.0)
+      e.haloMat.opacity = 0.8
+      e.haloMat.rotation = Math.random() * Math.PI * 2
+      e.smoke.position.copy(pos)
+      e.smoke.scale.setScalar(1.4)
+      e.smokeMat.opacity = 0.34
+      e.smokeMat.rotation = Math.random() * Math.PI * 2
       const attr = e.pts.geometry.attributes.position
       for (let s = 0; s < SPARKS; s++) {
         attr.setXYZ(s, pos.x, pos.y, pos.z)
-        e.vels[s].randomDirection().multiplyScalar(6 + Math.random() * 9)
+        e.vels[s].randomDirection().multiplyScalar(7 + Math.random() * 13)
       }
       attr.needsUpdate = true
       e.sparkMat.opacity = 1
       e.sprite.visible = true
+      e.halo.visible = true
+      e.smoke.visible = true
       e.pts.visible = true
     }
     function updateExplosions(delta) {
       for (const e of explosions) {
         if (!e.active) continue
-        e.life += delta / 0.85
-        const t = Math.min(e.life, 1)
-        e.sprite.scale.setScalar(0.6 + t * 7.4)
-        e.spriteMat.opacity = (1 - t) * 0.95
-        e.sparkMat.opacity = (1 - t) * 0.9
+        e.life += delta
+        const fireT = Math.min(1, e.life / 0.75)
+        e.sprite.scale.setScalar(0.7 + (1 - (1 - fireT) * (1 - fireT)) * 8.5)
+        e.spriteMat.opacity = Math.pow(1 - fireT, 1.6) * 0.95
+
+        const haloEnd = 0.55
+        const haloOp = Math.max(0, 1 - e.life / haloEnd)
+        e.halo.scale.setScalar(1.0 + (1 - haloOp) * 11)
+        e.haloMat.opacity = haloOp * haloOp * 0.8
+
+        const smokeEnd = 1.55
+        const smokeT = Math.min(1, e.life / smokeEnd)
+        e.smoke.scale.setScalar(1.4 + (1 - (1 - smokeT) * (1 - smokeT)) * 8.5)
+        e.smokeMat.opacity = 0.34 * (1 - smokeT) * Math.min(1, e.life / 0.12)
+        e.smoke.position.copy(e.center)
+        e.smoke.position.y += smokeT * 0.9
+        e.smokeMat.rotation += delta * 0.25
+
+        const sparkT = Math.min(1, e.life / 0.9)
+        e.sparkMat.opacity = 1 - sparkT
         const attr = e.pts.geometry.attributes.position
         const p = attr.array
         for (let s = 0; s < SPARKS; s++) {
           p[s * 3] += e.vels[s].x * delta
           p[s * 3 + 1] += e.vels[s].y * delta
           p[s * 3 + 2] += e.vels[s].z * delta
+          e.vels[s].multiplyScalar(Math.max(0, 1 - delta * 1.2))
         }
         attr.needsUpdate = true
-        if (e.life >= 1) {
+
+        if (e.life >= smokeEnd) {
           e.active = false
           e.sprite.visible = false
+          e.halo.visible = false
+          e.smoke.visible = false
           e.pts.visible = false
         }
       }
     }
+
+    // ---- camera focus presets (smooth fly-to + soft follow for moving targets) ----
+    const VIEW_DEFS = {
+      overview: { cam: [8, 40, 170], target: [-8, 0, -6] },
+      planet: { anchor: 'planet', cam: [46, 42, 112], target: [0, -2, 0] },
+      ring: { anchor: 'planet', cam: [58, 26, 88], target: [0, -4, 0] },
+      outpost: { anchor: 'outpost', cam: [31, 17, -27], target: [0, 2.4, -1.5], following: true },
+      ms: { anchor: 'ms', cam: [5.5, 2.8, 12.5], target: [0, 3.3, 0], local: true, following: true },
+      squadron: { anchor: 'squadron', cam: [13, 8, 34], target: [0, 0, 0], local: true, following: true }
+    }
+    const camAnim = { tween: null, followKey: null, prevAnchor: new THREE.Vector3() }
+    const _viewCam = new THREE.Vector3()
+    const _viewTgt = new THREE.Vector3()
+    const _viewCamPos = new THREE.Vector3()
+    const _viewTgtPos = new THREE.Vector3()
+    const _viewAnchor = new THREE.Vector3()
+    const _viewDelta = new THREE.Vector3()
+    const _viewQuat = new THREE.Quaternion()
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+
+    function getAnchor(key, out) {
+      const def = VIEW_DEFS[key]
+      if (!def) return out.copy(PLANET_POS)
+      if (def.anchor === 'outpost') return out.copy(outpost.group.position)
+      if (def.anchor === 'ms') return out.copy(ms.group.position)
+      if (def.anchor === 'squadron') return out.copy(ships[0].group.position)
+      return out.copy(PLANET_POS)
+    }
+    function getViewPose(key, outPos, outTarget) {
+      const def = VIEW_DEFS[key]
+      if (!def) return
+      if (!def.anchor) {
+        outPos.fromArray(def.cam)
+        outTarget.fromArray(def.target)
+        // pull the overview camera back on portrait screens so the ring fits
+        if (key === 'overview' && camera.aspect < 1) {
+          const pullBack = Math.min(1.65, 1 / Math.max(0.6, Math.sqrt(camera.aspect)))
+          _viewTgt.fromArray(def.target)
+          outPos.sub(_viewTgt).multiplyScalar(pullBack).add(_viewTgt)
+        }
+        return
+      }
+      if (def.anchor === 'planet') {
+        outPos.copy(PLANET_POS).add(_viewCam.fromArray(def.cam))
+        outTarget.copy(PLANET_POS).add(_viewTgt.fromArray(def.target))
+        return
+      }
+      if (def.anchor === 'outpost') {
+        outPos.copy(outpost.group.position).add(_viewCam.fromArray(def.cam))
+        outTarget.copy(outpost.group.position).add(_viewTgt.fromArray(def.target))
+        return
+      }
+      const obj = def.anchor === 'ms' ? ms.group : ships[0].group
+      obj.updateWorldMatrix(true, false)
+      obj.getWorldQuaternion(_viewQuat)
+      outPos.fromArray(def.cam).applyQuaternion(_viewQuat).add(obj.position)
+      outTarget.fromArray(def.target).applyQuaternion(_viewQuat).add(obj.position)
+    }
+    function updateCameraFocus(delta) {
+      if (camAnim.tween) {
+        const tw = camAnim.tween
+        tw.t = Math.min(1, tw.t + delta / tw.dur)
+        getViewPose(tw.key, _viewCamPos, _viewTgtPos)
+        const k = easeInOutCubic(tw.t)
+        camera.position.lerpVectors(tw.fromPos, _viewCamPos, k)
+        orbit.target.lerpVectors(tw.fromTgt, _viewTgtPos, k)
+        if (tw.t >= 1) {
+          camAnim.tween = null
+          if (VIEW_DEFS[tw.key].following) {
+            camAnim.followKey = tw.key
+            getAnchor(tw.key, camAnim.prevAnchor)
+          }
+        }
+        return
+      }
+      if (camAnim.followKey) {
+        getAnchor(camAnim.followKey, _viewAnchor)
+        _viewDelta.subVectors(_viewAnchor, camAnim.prevAnchor)
+        camera.position.add(_viewDelta)
+        orbit.target.add(_viewDelta)
+        camAnim.prevAnchor.copy(_viewAnchor)
+      }
+    }
+    focusController = (key) => {
+      const def = VIEW_DEFS[key]
+      if (!def || !camera || !orbit) return
+      focusKey.value = key
+      autoRotate.value = key === 'overview'
+      camAnim.tween = {
+        key, t: 0, dur: 1.6,
+        fromPos: camera.position.clone(),
+        fromTgt: orbit.target.clone()
+      }
+      camAnim.followKey = null
+    }
+    const cancelFocusTween = () => {
+      if (!camAnim.tween) return
+      const key = camAnim.tween.key
+      camAnim.tween = null
+      if (VIEW_DEFS[key]?.following) {
+        camAnim.followKey = key
+        getAnchor(key, camAnim.prevAnchor)
+      }
+    }
+    const onFocusPointer = () => cancelFocusTween()
+    const onFocusWheel = () => cancelFocusTween()
+    const onFocusKeyDown = (e) => {
+      if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) return
+      if (camAnim.tween || camAnim.followKey) {
+        camAnim.tween = null
+        camAnim.followKey = null
+        if (focusKey.value !== 'overview' && focusKey.value !== 'free') focusKey.value = 'free'
+      }
+    }
+    renderer.domElement.addEventListener('pointerdown', onFocusPointer)
+    renderer.domElement.addEventListener('wheel', onFocusWheel, { passive: true })
+    window.addEventListener('keydown', onFocusKeyDown)
 
     let CLOCK_DELTA = 0.016
     const clock = { last: performance.now() }
@@ -1791,32 +2803,46 @@ export function useSpaceScene(containerRef) {
       clock.last = now
       const elapsed = clock.last / 1000
 
-      orbit.autoRotate = autoRotate.value
+      orbit.autoRotate = autoRotate.value && !camAnim.tween
       planet.rotation.y = elapsed * 0.008
+      clouds.rotation.y = 1.1 + elapsed * 0.007
+      cloudMat.uniforms.uTime.value = elapsed * 0.06
+      starSkyMat.uniforms.uTime.value = elapsed
       updateBelt(elapsed)
-      updateOutpost(elapsed)
-      updateMobileSuit(elapsed)
+      updateOutpost(elapsed, CLOCK_DELTA)
+      updateMobileSuit(elapsed, CLOCK_DELTA)
       updateSquadron(elapsed, CLOCK_DELTA)
       updateRaiders(elapsed, CLOCK_DELTA)
       updateBolts(elapsed, CLOCK_DELTA)
       updateExplosions(CLOCK_DELTA)
-      for (const m of nebulaMats) m.rotation += CLOCK_DELTA * 0.01
+      updateTrails(CLOCK_DELTA)
+      for (const m of nebulaMats) m.rotation += CLOCK_DELTA * 0.008
       orbit.update()
-      renderer.render(scene, camera)
+      updateCameraFocus(CLOCK_DELTA)
+      composer.render()
     }
     animate()
 
     const onResize = () => {
       const w = container.clientWidth
       const h = container.clientHeight
+      const curDpr = Math.min(window.devicePixelRatio, 2)
       camera.aspect = w / h
       camera.updateProjectionMatrix()
+      renderer.setPixelRatio(curDpr)
       renderer.setSize(w, h)
+      composer.setPixelRatio(curDpr)
+      composer.setSize(w, h)
+      starSkyMat.uniforms.uPixelRatio.value = curDpr
+      trailMat.uniforms.uScale.value = (h * curDpr) / (2 * Math.tan(THREE.MathUtils.degToRad(55 / 2)))
     }
     window.addEventListener('resize', onResize)
 
     dispose.onCleanup = () => {
       window.removeEventListener('resize', onResize)
+      renderer.domElement.removeEventListener('pointerdown', onFocusPointer)
+      renderer.domElement.removeEventListener('wheel', onFocusWheel)
+      window.removeEventListener('keydown', onFocusKeyDown)
     }
   }
 
@@ -1824,6 +2850,8 @@ export function useSpaceScene(containerRef) {
     disposed = true
     cancelAnimationFrame(frame)
     dispose.onCleanup?.()
+    dispose.onCleanup = null
+    focusController = null
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
@@ -1832,10 +2860,14 @@ export function useSpaceScene(containerRef) {
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
       for (const m of mats) m?.dispose?.()
     })
+    composer?.passes?.slice().forEach((pass) => pass.dispose?.())
+    composer?.dispose?.()
+    composer = null
+    bloomPass = null
     for (const t of texAssets) t.dispose()
     renderer?.dispose()
     renderer = scene = camera = orbit = null
   }
 
-  return { init, dispose, autoRotate, toggleAutoRotate }
+  return { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey }
 }
