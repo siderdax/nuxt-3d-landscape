@@ -1,10 +1,55 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js'
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js'
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { useCameraMove } from './useCameraMove'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 const MAP = 160
 const ROADS = [0, 20, -20, 40, -40, 60, -60, 80, -80]
+
+// Blender-authored hero assets (see scripts/blender/build_*.py)
+const CITY_MODELS = {
+  coupe: '/models/city/coupe.glb',
+  taxi: '/models/city/taxi.glb',
+  monorail: '/models/city/monorail.glb',
+  airship: '/models/city/airship.glb'
+}
+
+const OVERVIEW_CAM = [48, 40, 88]
+const OVERVIEW_TARGET = [0, 4.5, 0]
+const CAR_LANE = 1.22
+const TRACK_STRAIGHT = 30
+const TRACK_RADIUS = 5
+const TRACK_PERIM = 4 * TRACK_STRAIGHT + 2 * Math.PI * TRACK_RADIUS
+const MONORAIL_Y = 7.97
+
+// rounded-square monorail loop around the central plaza (x/z = ±20)
+function monorailPointAt(s, out) {
+  const L = TRACK_STRAIGHT
+  const arc = Math.PI * TRACK_RADIUS / 2
+  let u = ((s % TRACK_PERIM) + TRACK_PERIM) % TRACK_PERIM
+  if (u < L) { out.set(20, 0, -15 + u); return out }
+  u -= L
+  if (u < arc) { const a = u / TRACK_RADIUS; out.set(15 + Math.cos(a) * TRACK_RADIUS, 0, 15 + Math.sin(a) * TRACK_RADIUS); return out }
+  u -= arc
+  if (u < L) { out.set(15 - u, 0, 20); return out }
+  u -= L
+  if (u < arc) { const a = Math.PI / 2 + u / TRACK_RADIUS; out.set(-15 + Math.cos(a) * TRACK_RADIUS, 0, 15 + Math.sin(a) * TRACK_RADIUS); return out }
+  u -= arc
+  if (u < L) { out.set(-20, 0, 15 - u); return out }
+  u -= L
+  if (u < arc) { const a = Math.PI + u / TRACK_RADIUS; out.set(-15 + Math.cos(a) * TRACK_RADIUS, 0, -15 + Math.sin(a) * TRACK_RADIUS); return out }
+  u -= arc
+  if (u < L) { out.set(-15 + u, 0, -20); return out }
+  u -= L
+  const a = 1.5 * Math.PI + u / TRACK_RADIUS
+  out.set(15 + Math.cos(a) * TRACK_RADIUS, 0, -15 + Math.sin(a) * TRACK_RADIUS)
+  return out
+}
 
 // ---------- canvas texture helpers ----------
 
@@ -467,6 +512,69 @@ function makeSignCanvas() {
   }
   ctx.fillStyle = 'rgba(255,255,255,0.8)'
   for (let i = 0; i < 18; i++) ctx.fillRect(Math.random() * W, Math.random() * H, 1, 1)
+  return c
+}
+
+// big animated-looking neon billboard for the Blender airship's side panels
+function makeAirshipAdCanvas() {
+  const W = 768, H = 200
+  const c = document.createElement('canvas')
+  c.width = W
+  c.height = H
+  const ctx = c.getContext('2d')
+  const grad = ctx.createLinearGradient(0, 0, W, H)
+  grad.addColorStop(0, '#180a32')
+  grad.addColorStop(0.55, '#2c0f47')
+  grad.addColorStop(1, '#091b34')
+  ctx.fillStyle = grad
+  ctx.fillRect(0, 0, W, H)
+  // scanlines
+  ctx.fillStyle = 'rgba(255,255,255,0.035)'
+  for (let y = 0; y < H; y += 5) ctx.fillRect(0, y, W, 1)
+  // neon frame
+  ctx.lineWidth = 10
+  ctx.strokeStyle = '#35e6ff'
+  ctx.strokeRect(7, 7, W - 14, H - 14)
+  ctx.lineWidth = 4
+  ctx.strokeStyle = '#ff3fa8'
+  ctx.strokeRect(20, 20, W - 40, H - 40)
+  // diagonal accent slabs on the right
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(W * 0.64, 34, W * 0.32, H - 68)
+  ctx.clip()
+  ctx.fillStyle = 'rgba(53,230,255,0.16)'
+  for (let i = -4; i < 14; i++) {
+    ctx.beginPath()
+    ctx.moveTo(W * 0.62 + i * 44, H)
+    ctx.lineTo(W * 0.62 + i * 44 + 20, H)
+    ctx.lineTo(W * 0.62 + i * 44 + 64, 0)
+    ctx.lineTo(W * 0.62 + i * 44 + 44, 0)
+    ctx.closePath()
+    ctx.fill()
+  }
+  ctx.restore()
+  // main type
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = '#ff3fa8'
+  ctx.font = '900 88px "Arial Black", "DejaVu Sans", sans-serif'
+  ctx.fillText('NOVA', 44, 86)
+  ctx.fillStyle = '#fff3fb'
+  ctx.font = '700 38px "Courier New", monospace'
+  ctx.fillText('NEON DISTRICT', 52, 150)
+  ctx.fillStyle = '#35e6ff'
+  ctx.font = '700 25px "Courier New", monospace'
+  ctx.fillText('AURORA NIGHTS  //  24H', 388, 116)
+  ctx.fillStyle = '#ffe35a'
+  ctx.font = '700 22px "Courier New", monospace'
+  ctx.fillText('SKYLINE TRANSIT  ·  LOOP LINE', 388, 154)
+  // bulb dots
+  for (let i = 0; i < 20; i++) {
+    ctx.fillStyle = i % 2 ? '#35e6ff' : '#ff5fc0'
+    ctx.beginPath()
+    ctx.arc(36 + i * 36.6, 186, 4, 0, Math.PI * 2)
+    ctx.fill()
+  }
   return c
 }
 
@@ -1050,12 +1158,24 @@ function makeTruck(wheelGeo, wheelMat) {
 // ---------- scene ----------
 
 export function useCityScene(containerRef) {
-  let renderer, scene, camera, orbit, frame, stopCameraMove
+  let renderer, scene, camera, orbit, frame, stopCameraMove, composer, bloomPass
   let disposed = false
+  let focusController = null
+  let startFocusRef = null
+  let pendingFocus = null
   const autoRotate = ref(true)
+  const focusKey = ref('overview')
   const texAssets = []
 
   const cars = []
+  let laneCursor = 0
+  const laneUse = []
+  let monorailCars = []
+  let monorailTrain = null
+  let monorailReady = false
+  let airship = null
+  let airshipReady = false
+  let heroCar = null
   let beaconGroup = null
   let blinkMat = null
   let fountain = null
@@ -1068,6 +1188,10 @@ export function useCityScene(containerRef) {
     autoRotate.value = !autoRotate.value
   }
 
+  function focusOn(key) {
+    focusController?.(key)
+  }
+
   function init() {
     if (!containerRef.value) return
     const container = containerRef.value
@@ -1078,26 +1202,36 @@ export function useCityScene(containerRef) {
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.25
+    renderer.toneMappingExposure = 1.15
     renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    renderer.shadowMap.type = THREE.PCFShadowMap
     container.appendChild(renderer.domElement)
 
     scene = new THREE.Scene()
     scene.background = new THREE.Color(0x0c0f24)
     scene.fog = new THREE.Fog(0x16162e, 80, 340)
-    camera = new THREE.PerspectiveCamera(52, width / height, 0.5, 700)
-    camera.position.set(48, 42, 88)
+    camera = new THREE.PerspectiveCamera(width / height < 1 ? 60 : 52, width / height, 0.5, 700)
+    camera.position.fromArray(OVERVIEW_CAM)
 
     orbit = new OrbitControls(camera, renderer.domElement)
-    orbit.target.set(0, 2, 0)
+    orbit.target.fromArray(OVERVIEW_TARGET)
     orbit.enableDamping = true
     orbit.dampingFactor = 0.05
-    orbit.minDistance = 15
+    orbit.minDistance = 12
     orbit.maxDistance = 280
     orbit.maxPolarAngle = Math.PI / 2.06
     orbit.autoRotateSpeed = 0.12
     stopCameraMove = useCameraMove(camera, orbit, 30)
+
+    // ---- post-processing: neon bloom ----
+    const dpr = Math.min(window.devicePixelRatio, 2)
+    composer = new EffectComposer(renderer)
+    composer.setPixelRatio(dpr)
+    composer.setSize(width, height)
+    composer.addPass(new RenderPass(scene, camera))
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.34, 0.58, 0.86)
+    composer.addPass(bloomPass)
+    composer.addPass(new OutputPass())
 
     // ---- lights ----
     scene.add(new THREE.AmbientLight(0x334466, 0.85))
@@ -1326,19 +1460,208 @@ export function useCityScene(containerRef) {
     createRadioTower()
     createFountain()
 
-    // ---- cars ----
+    // ---- Blender hero assets + traffic ----
+    createMonorailGuideway()
     createCars()
+    loadCityBlenderAssets()
+
+    // ---- camera focus presets (Overview / Spire / Plaza / Monorail / Airship / Street) ----
+    const VIEW_DEFS = {
+      overview: { following: null },
+      spire: { following: null },
+      plaza: { following: null },
+      monorail: { following: 'monorail' },
+      airship: { following: 'airship' },
+      street: { following: 'street' }
+    }
+    const camAnim = {
+      tween: null, followKey: null,
+      prevAnchor: new THREE.Vector3(), prevQuat: new THREE.Quaternion()
+    }
+    const _viewPos = new THREE.Vector3()
+    const _viewTgt = new THREE.Vector3()
+    const _viewAnchor = new THREE.Vector3()
+    const _viewQuat = new THREE.Quaternion()
+    const _viewCurQuat = new THREE.Quaternion()
+    const _viewInvQuat = new THREE.Quaternion()
+    const _viewDq = new THREE.Quaternion()
+    const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+
+    function getViewPose(key, outPos, outTarget) {
+      const aspect = camera.aspect
+      if (key === 'overview') {
+        outTarget.fromArray(OVERVIEW_TARGET)
+        outPos.fromArray(OVERVIEW_CAM)
+        if (aspect < 1) {
+          const pull = Math.min(1.55, 1 / Math.max(0.64, Math.sqrt(aspect)))
+          outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
+        }
+      } else if (key === 'spire') {
+        outTarget.set(0, 16, 13.5)
+        outPos.set(24, 20, 44)
+        if (aspect < 1) {
+          const pull = 1.22
+          outPos.sub(outTarget).multiplyScalar(pull).add(outTarget)
+        }
+      } else if (key === 'plaza') {
+        outTarget.set(0, 4.0, 2.0)
+        outPos.set(9.5, 9.5, 16.5)
+      } else if (key === 'street') {
+        if (heroCar) {
+          const g = heroCar.group
+          g.getWorldQuaternion(_viewQuat)
+          outTarget.copy(g.position).add(new THREE.Vector3(0, 0.95, 2.0).applyQuaternion(_viewQuat))
+          outPos.copy(g.position).add(new THREE.Vector3(3.2, 2.7, -7.4).applyQuaternion(_viewQuat))
+        } else {
+          outTarget.set(20.2, 2.8, 8)
+          outPos.set(17.0, 4.4, 36)
+        }
+      } else if (key === 'monorail') {
+        if (!monorailReady || !monorailCars.length) {
+          outTarget.fromArray(OVERVIEW_TARGET)
+          outPos.fromArray(OVERVIEW_CAM)
+          return
+        }
+        const lead = monorailCars[0].group
+        lead.getWorldQuaternion(_viewQuat)
+        outTarget.copy(lead.position).add(new THREE.Vector3(0, 2.1, 1.3).applyQuaternion(_viewQuat))
+        outPos.copy(lead.position).add(new THREE.Vector3(-8.4, 6.6, -9.4).applyQuaternion(_viewQuat))
+      } else if (key === 'airship') {
+        if (!airshipReady || !airship) {
+          outTarget.fromArray(OVERVIEW_TARGET)
+          outPos.fromArray(OVERVIEW_CAM)
+          return
+        }
+        const g = airship.group
+        g.getWorldQuaternion(_viewQuat)
+        outTarget.copy(g.position).add(new THREE.Vector3(0, -0.4, 1.0).applyQuaternion(_viewQuat))
+        outPos.copy(g.position).add(new THREE.Vector3(15, 7.5, 18).applyQuaternion(_viewQuat))
+      }
+    }
+
+    function getFollowAnchor(key, out) {
+      if (key === 'monorail' && monorailCars.length) {
+        const p = monorailCars[0].group.position
+        return out.set(p.x, p.y + 2.2, p.z)
+      }
+      if (key === 'airship' && airship) {
+        return out.copy(airship.group.position)
+      }
+      if (key === 'street' && heroCar) {
+        return out.copy(heroCar.group.position)
+      }
+      getViewPose(key, _viewPos, out)
+      return out
+    }
+
+    function getFollowOrientation(key, out) {
+      if (key === 'monorail' && monorailCars.length) return out.copy(monorailCars[0].group.quaternion)
+      if (key === 'airship' && airship) return out.copy(airship.group.quaternion)
+      if (key === 'street' && heroCar) return out.copy(heroCar.group.quaternion)
+      return out.identity()
+    }
+
+    function updateCameraFocus(delta) {
+      if (camAnim.tween) {
+        const tw = camAnim.tween
+        tw.t = Math.min(1, tw.t + delta / tw.dur)
+        getViewPose(tw.key, _viewPos, _viewTgt)
+        const k = easeInOutCubic(tw.t)
+        camera.position.lerpVectors(tw.fromPos, _viewPos, k)
+        orbit.target.lerpVectors(tw.fromTgt, _viewTgt, k)
+        if (tw.t >= 1) {
+          camAnim.tween = null
+          if (VIEW_DEFS[tw.key].following) {
+            camAnim.followKey = tw.key
+            getFollowAnchor(tw.key, camAnim.prevAnchor)
+            getFollowOrientation(tw.key, camAnim.prevQuat)
+          }
+        }
+        return
+      }
+      if (camAnim.followKey) {
+        const key = camAnim.followKey
+        getFollowAnchor(key, _viewAnchor)
+        getFollowOrientation(key, _viewCurQuat)
+        // rotate the whole camera/target rig around the anchor, then translate it
+        _viewInvQuat.copy(camAnim.prevQuat).invert()
+        _viewDq.copy(_viewCurQuat).multiply(_viewInvQuat)
+        camera.position.sub(camAnim.prevAnchor).applyQuaternion(_viewDq).add(_viewAnchor)
+        orbit.target.sub(camAnim.prevAnchor).applyQuaternion(_viewDq).add(_viewAnchor)
+        camAnim.prevAnchor.copy(_viewAnchor)
+        camAnim.prevQuat.copy(_viewCurQuat)
+      }
+    }
+
+    function startFocus(key) {
+      const def = VIEW_DEFS[key]
+      if (!def || !camera || !orbit) return
+      focusKey.value = key
+      autoRotate.value = key === 'overview'
+      camAnim.tween = {
+        key, t: 0, dur: 1.6,
+        fromPos: camera.position.clone(),
+        fromTgt: orbit.target.clone()
+      }
+      camAnim.followKey = null
+    }
+    startFocusRef = startFocus
+
+    focusController = (key) => {
+      if (!VIEW_DEFS[key] || !camera || !orbit) return
+      if ((key === 'monorail' && !monorailReady) || (key === 'airship' && !airshipReady) || (key === 'street' && !heroCar)) {
+        pendingFocus = key
+        focusKey.value = key
+        autoRotate.value = false
+        return
+      }
+      pendingFocus = null
+      startFocus(key)
+    }
+    const cancelFocusTween = () => {
+      pendingFocus = null
+      if (!camAnim.tween) return
+      const key = camAnim.tween.key
+      camAnim.tween = null
+      if (VIEW_DEFS[key]?.following) {
+        camAnim.followKey = key
+        getFollowAnchor(key, camAnim.prevAnchor)
+        getFollowOrientation(key, camAnim.prevQuat)
+      }
+    }
+    const onFocusPointer = () => cancelFocusTween()
+    const onFocusWheel = () => cancelFocusTween()
+    const onFocusKeyDown = (e) => {
+      if (!['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) return
+      if (camAnim.tween || camAnim.followKey || pendingFocus) {
+        pendingFocus = null
+        camAnim.tween = null
+        camAnim.followKey = null
+        if (focusKey.value !== 'overview' && focusKey.value !== 'free') focusKey.value = 'free'
+      }
+    }
+    renderer.domElement.addEventListener('pointerdown', onFocusPointer)
+    renderer.domElement.addEventListener('wheel', onFocusWheel, { passive: true })
+    window.addEventListener('keydown', onFocusKeyDown)
 
     const onResize = () => {
       const w = container.clientWidth
       const h = container.clientHeight
+      const curDpr = Math.min(window.devicePixelRatio, 2)
       camera.aspect = w / h
+      camera.fov = camera.aspect < 1 ? 60 : 52
       camera.updateProjectionMatrix()
+      renderer.setPixelRatio(curDpr)
       renderer.setSize(w, h)
+      composer.setPixelRatio(curDpr)
+      composer.setSize(w, h)
     }
     window.addEventListener('resize', onResize)
     dispose.onCleanup = () => {
       window.removeEventListener('resize', onResize)
+      renderer.domElement.removeEventListener('pointerdown', onFocusPointer)
+      renderer.domElement.removeEventListener('wheel', onFocusWheel)
+      window.removeEventListener('keydown', onFocusKeyDown)
     }
 
     // ---- animation ----
@@ -1352,8 +1675,10 @@ export function useCityScene(containerRef) {
       clock.last = now
       const elapsed = clock.last / 1000
 
-      orbit.autoRotate = autoRotate.value
+      orbit.autoRotate = autoRotate.value && !camAnim.tween
       updateCars(CLOCK_DELTA)
+      updateMonorail(elapsed)
+      updateAirship(elapsed)
       if (beaconGroup) beaconGroup.rotation.y = elapsed * 0.9
       if (blinkMat) blinkMat.emissiveIntensity = 0.4 + 1.8 * Math.pow(Math.max(0, Math.sin(elapsed * 2.2)), 3)
       if (fountain) {
@@ -1376,7 +1701,8 @@ export function useCityScene(containerRef) {
         }
       }
       orbit.update()
-      renderer.render(scene, camera)
+      updateCameraFocus(CLOCK_DELTA)
+      composer.render()
     }
     animate()
   }
@@ -2168,54 +2494,404 @@ export function useCityScene(containerRef) {
 
   // ---------- cars ----------
 
+  // ---------- monorail guideway (rounded-square loop at ±20 around the plaza) ----------
+
+  function createMonorailGuideway() {
+    const N = 240
+    const HALF_W = 0.85
+    const TOP_Y = 7.95
+    const BOT_Y = 7.5
+    const beamMat = new THREE.MeshStandardMaterial({
+      color: 0x2c3444, roughness: 0.42, metalness: 0.58, emissive: 0x101a27, emissiveIntensity: 0.45
+    })
+    const neonMat = new THREE.MeshStandardMaterial({
+      color: 0x0a2733, emissive: 0x2ddcff, emissiveIntensity: 2.8, roughness: 0.3, metalness: 0.35
+    })
+    const pylonMat = new THREE.MeshStandardMaterial({
+      color: 0x394355, roughness: 0.48, metalness: 0.55, emissive: 0x121c29, emissiveIntensity: 0.35
+    })
+
+    const p1 = new THREE.Vector3()
+    const p2 = new THREE.Vector3()
+    const sample = (s) => {
+      monorailPointAt(s, p1)
+      monorailPointAt(s + 0.25, p2)
+      const tx = p2.x - p1.x
+      const tz = p2.z - p1.z
+      const len = Math.hypot(tx, tz) || 1
+      return { x: p1.x, z: p1.z, tx: tx / len, tz: tz / len, nx: tz / len, nz: -tx / len }
+    }
+
+    // box girder: top, inner/outer sides and bottom in one mesh
+    {
+      const pos = []
+      const idx = []
+      for (let i = 0; i <= N; i++) {
+        const s = (i / N) * TRACK_PERIM
+        const q = sample(s)
+        const lx = q.x + q.nx * HALF_W, lz = q.z + q.nz * HALF_W
+        const rx = q.x - q.nx * HALF_W, rz = q.z - q.nz * HALF_W
+        pos.push(lx, TOP_Y, lz, rx, TOP_Y, rz, rx, BOT_Y, rz, lx, BOT_Y, lz)
+      }
+      for (let i = 0; i < N; i++) {
+        const a = i * 4
+        const b = (i + 1) * 4
+        // top (LT, RT, RT', LT')
+        idx.push(a, a + 1, b + 1, a, b + 1, b)
+        // right side (RT, RB, RB', RT')
+        idx.push(a + 1, a + 2, b + 2, a + 1, b + 2, b + 1)
+        // bottom (RB, LB, LB', RB')
+        idx.push(a + 2, a + 3, b + 3, a + 2, b + 3, b + 2)
+        // left side (LB, LT, LT', LB')
+        idx.push(a + 3, a, b, a + 3, b, b + 3)
+      }
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+      geo.setIndex(idx)
+      geo.computeVertexNormals()
+      const beam = new THREE.Mesh(geo, beamMat)
+      beam.castShadow = true
+      beam.receiveShadow = true
+      scene.add(beam)
+    }
+
+    // two thin neon guide strips along the top edges
+    const makeStrip = (offA, offB, y) => {
+      const pos = []
+      const uv = []
+      const idx = []
+      for (let i = 0; i <= N; i++) {
+        const q = sample((i / N) * TRACK_PERIM)
+        const ax = q.x + q.nx * offA, az = q.z + q.nz * offA
+        const bx = q.x + q.nx * offB, bz = q.z + q.nz * offB
+        pos.push(bx, y, bz, ax, y, az)
+        uv.push(0, i / N, 1, i / N)
+        if (i < N) {
+          const a = i * 2
+          const b = (i + 1) * 2
+          idx.push(a, a + 1, b + 1, a, b + 1, b)
+        }
+      }
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+      geo.setIndex(idx)
+      geo.computeVertexNormals()
+      const mesh = new THREE.Mesh(geo, neonMat)
+      scene.add(mesh)
+    }
+    makeStrip(0.66, 0.78, 7.972)
+    makeStrip(-0.78, -0.66, 7.972)
+
+    // hammerhead piers spaced evenly around the loop
+    const PYLONS = 12
+    const colGeo = new THREE.BoxGeometry(0.34, 7.14, 0.34)
+    colGeo.translate(0, 3.57, 0)
+    const capGeo = new THREE.BoxGeometry(1.62, 0.36, 0.36)
+    capGeo.translate(0, 7.32, 0)
+    const baseGeo = new THREE.BoxGeometry(0.66, 0.3, 0.66)
+    baseGeo.translate(0, 0.15, 0)
+    const bandGeo = new THREE.BoxGeometry(0.46, 0.1, 0.46)
+    bandGeo.translate(0, 5.9, 0)
+    const cols = new THREE.InstancedMesh(colGeo, pylonMat, PYLONS)
+    const caps = new THREE.InstancedMesh(capGeo, pylonMat, PYLONS)
+    const bases = new THREE.InstancedMesh(baseGeo, beamMat, PYLONS)
+    const bands = new THREE.InstancedMesh(bandGeo, neonMat, PYLONS)
+    const dummy = new THREE.Object3D()
+    for (let i = 0; i < PYLONS; i++) {
+      const s = (i + 0.5) * (TRACK_PERIM / PYLONS)
+      const q = sample(s)
+      dummy.position.set(q.x, 0, q.z)
+      dummy.rotation.set(0, Math.atan2(q.tx, q.tz), 0)
+      dummy.scale.set(1, 1, 1)
+      dummy.updateMatrix()
+      cols.setMatrixAt(i, dummy.matrix)
+      caps.setMatrixAt(i, dummy.matrix)
+      bases.setMatrixAt(i, dummy.matrix)
+      bands.setMatrixAt(i, dummy.matrix)
+    }
+    for (const im of [cols, caps, bases, bands]) {
+      im.instanceMatrix.needsUpdate = true
+      im.castShadow = true
+      scene.add(im)
+    }
+  }
+
+  // ---------- traffic ----------
+
+  const LANE_DEFS = []
+  for (const rx of [20, -20, 60, -60]) {
+    LANE_DEFS.push({ axis: 'z', road: rx, sign: 1, dir: 1 })
+    LANE_DEFS.push({ axis: 'z', road: rx, sign: -1, dir: -1 })
+  }
+  for (const rz of [20, -20]) {
+    LANE_DEFS.push({ axis: 'x', road: rz, sign: 1, dir: 1 })
+    LANE_DEFS.push({ axis: 'x', road: rz, sign: -1, dir: -1 })
+  }
+
+  function addTrafficVehicle(model, opts = {}) {
+    const li = laneCursor % LANE_DEFS.length
+    laneCursor++
+    const lane = LANE_DEFS[li]
+    const occ = laneUse[li] || 0
+    laneUse[li] = occ + 1
+    const fixed = lane.road + lane.sign * CAR_LANE
+    const along = ((li * 23 + occ * 72) % 140) - 70
+    const speed = opts.speed ?? (6 + Math.random() * 4)
+    if (lane.axis === 'z') {
+      model.group.position.set(fixed, 0, along)
+      model.group.rotation.y = lane.dir > 0 ? 0 : Math.PI
+    } else {
+      model.group.position.set(along, 0, fixed)
+      model.group.rotation.y = lane.dir > 0 ? Math.PI / 2 : -Math.PI / 2
+    }
+    scene.add(model.group)
+    cars.push({
+      ...model,
+      roadAxis: lane.axis,
+      pos: fixed,
+      dir: lane.dir,
+      speed,
+      curSpeed: speed,
+      waiting: false,
+      follow: null,
+      id: cars.length,
+      spinX: !!model.spinX,
+      wheelRadius: model.wheelRadius || 0.22
+    })
+  }
+
   function createCars() {
+    laneCursor = 0
+    laneUse.length = 0
+    // heavy procedural traffic is available immediately (and acts as a fallback)
     const wheelGeo = new THREE.CylinderGeometry(0.22, 0.22, 0.16, 10)
     const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111114, roughness: 0.9 })
-    const sedanColors = [0xff4444, 0x4488ff, 0xeeeeee, 0x44dd88, 0xff88aa, 0x22cccc, 0xffb03a, 0x6a5acd, 0xffffff, 0xff6a4a]
     const busColors = [0x2a7fdd, 0xd97b29, 0x8a3ab0, 0x2a9d8f]
-    const models = []
-    for (let i = 0; i < 24; i++) {
-      const k = i % 6
-      if (k === 0) models.push(makeSedan(sedanColors[i % sedanColors.length], wheelGeo, wheelMat))
-      else if (k === 1) models.push(makeTaxi(wheelGeo, wheelMat))
-      else if (k === 2) models.push(makeBus(busColors[i % 4], wheelGeo, wheelMat))
-      else if (k === 3) models.push(makeTruck(wheelGeo, wheelMat))
-      else if (k === 4) models.push(makeSedan(sedanColors[(i + 3) % sedanColors.length], wheelGeo, wheelMat))
-      else models.push(makeBus(busColors[(i + 1) % 4], wheelGeo, wheelMat))
+    for (let i = 0; i < 6; i++) {
+      const m = makeBus(busColors[i % busColors.length], wheelGeo, wheelMat)
+      m.group.scale.setScalar(1.15)
+      addTrafficVehicle({ ...m, spinX: false, wheelRadius: 0.253 }, { speed: 5.6 + Math.random() * 2.2 })
     }
-    const vertical = [20, -20, 60, -60]
-    const horizontal = [20, -20]
-    const lane = 1.6
-    let idx = 0
-    for (const rx of vertical) {
-      for (const [ln, dir] of [[lane, 1], [-lane, -1]]) {
-        for (let c2 = 0; c2 < 2 && idx < models.length; c2++) {
-          const car = models[idx++]
-          const sp = 6 + Math.random() * 5
-          const z1 = Math.random() * 140 - 70
-          const z2 = z1 + 20 > 80 ? z1 - 140 : z1 + 20
-          car.group.position.set(rx + ln, 0, c2 === 0 ? z1 : z2)
-          car.group.rotation.y = dir > 0 ? 0 : Math.PI
-          scene.add(car.group)
-          cars.push({ ...car, roadAxis: 'z', pos: rx + ln, dir, speed: sp, curSpeed: sp, waiting: false })
+    for (let i = 0; i < 4; i++) {
+      const m = makeTruck(wheelGeo, wheelMat)
+      m.group.scale.setScalar(1.15)
+      addTrafficVehicle({ ...m, spinX: false, wheelRadius: 0.253 }, { speed: 6.0 + Math.random() * 2.4 })
+    }
+  }
+
+  function cloneVehicleModel(gltfScene, color) {
+    const root = gltfScene.clone(true)
+    const wheels = []
+    root.traverse((o) => {
+      if (o.isMesh) {
+        o.castShadow = true
+        o.receiveShadow = false
+        const mats = Array.isArray(o.material) ? o.material : [o.material]
+        if (mats.length === 1 && mats[0] && typeof mats[0].name === 'string' && mats[0].name.toLowerCase().includes('bodypaint')) {
+          const m = mats[0].clone()
+          m.color.setHex(color)
+          o.material = m
         }
       }
+      if (o.name && o.name.startsWith('wheel_')) wheels.push(o)
+    })
+    return { group: root, wheels }
+  }
+
+  function addProceduralCarFallback() {
+    const wheelGeo = new THREE.CylinderGeometry(0.22, 0.22, 0.16, 10)
+    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111114, roughness: 0.9 })
+    const colors = [0xff445f, 0x3f9eff, 0xe9eef5, 0x39d98a, 0xffb13a, 0x8d6bff, 0x5be7e0, 0xff7a3a]
+    for (let i = 0; i < 8; i++) {
+      const m = makeSedan(colors[i], wheelGeo, wheelMat)
+      m.group.scale.setScalar(1.15)
+      addTrafficVehicle({ ...m, spinX: false, wheelRadius: 0.253 }, { speed: 7.2 + Math.random() * 3.4 })
+      if (i === 0) heroCar = cars[cars.length - 1]
     }
-    for (const rz of horizontal) {
-      for (const [ln, dir] of [[lane, 1], [-lane, -1]]) {
-        for (let c2 = 0; c2 < 2 && idx < models.length; c2++) {
-          const car = models[idx++]
-          const sp = 6 + Math.random() * 5
-          const x1 = Math.random() * 140 - 70
-          const x2 = x1 + 20 > 80 ? x1 - 140 : x1 + 20
-          car.group.position.set(c2 === 0 ? x1 : x2, 0, rz + ln)
-          car.group.rotation.y = dir > 0 ? Math.PI / 2 : -Math.PI / 2
-          scene.add(car.group)
-          cars.push({ ...car, roadAxis: 'x', pos: rz + ln, dir, speed: sp, curSpeed: sp, waiting: false })
+    for (let i = 0; i < 6; i++) {
+      const m = makeTaxi(wheelGeo, wheelMat)
+      m.group.scale.setScalar(1.15)
+      addTrafficVehicle({ ...m, spinX: false, wheelRadius: 0.253 }, { speed: 6.4 + Math.random() * 3.2 })
+    }
+  }
+
+  // ---------- Blender GLB assets: monorail, airship, coupe/taxi fleet ----------
+
+  function loadCityBlenderAssets() {
+    const loader = new GLTFLoader()
+    const load = (url) => loader.loadAsync(url)
+
+    load(CITY_MODELS.monorail).then((gltf) => {
+      if (disposed) return
+      monorailReady = true
+      monorailTrain = { spacing: 6.55, speed: 6.4, count: 5 }
+      const base = gltf.scene
+      base.traverse((o) => {
+        if (o.isMesh) {
+          o.castShadow = true
+          o.receiveShadow = false
+        }
+      })
+      monorailCars = []
+      for (let i = 0; i < monorailTrain.count; i++) {
+        const group = i === 0 ? base : base.clone(true)
+        scene.add(group)
+        monorailCars.push({ group, offset: i * monorailTrain.spacing })
+      }
+      updateMonorail(performance.now() / 1000)
+      if (pendingFocus === 'monorail') {
+        pendingFocus = null
+        startFocusRef?.('monorail')
+      }
+    }).catch((err) => {
+      console.warn('[city] monorail GLB failed to load', err)
+    })
+
+    load(CITY_MODELS.airship).then((gltf) => {
+      if (disposed) return
+      airshipReady = true
+      const model = gltf.scene
+      model.traverse((o) => {
+        if (o.isMesh) {
+          o.castShadow = false
+          o.receiveShadow = false
+        }
+      })
+      const group = new THREE.Group()
+      group.add(model)
+
+      // neon side billboards (canvas art over the Blender frames)
+      const adTex = toTex(makeAirshipAdCanvas())
+      texAssets.push(adTex)
+      const adMat = new THREE.MeshBasicMaterial({
+        map: adTex, color: new THREE.Color().setRGB(1.28, 1.22, 1.38)
+      })
+      const adGeo = new THREE.PlaneGeometry(5.15, 1.40)
+      for (const side of [1, -1]) {
+        const ad = new THREE.Mesh(adGeo, adMat)
+        ad.position.set(side * 2.735, 0.22, 0.2)
+        ad.rotation.y = side * Math.PI / 2
+        group.add(ad)
+      }
+
+      // additive exhaust plumes on the four thruster nozzles
+      const plumeGeo = new THREE.ConeGeometry(0.42, 2.6, 12, 1, true)
+      plumeGeo.rotateX(-Math.PI / 2)
+      plumeGeo.translate(0, 0, -1.3)
+      const plumes = []
+      const plumeDefs = [
+        [-2.35, -0.55, -4.76, 1.0], [2.35, -0.55, -4.76, 1.0],
+        [-2.72, -0.58, 1.26, 0.62], [2.72, -0.58, 1.26, 0.62]
+      ]
+      for (let i = 0; i < plumeDefs.length; i++) {
+        const [x, y, z, sc] = plumeDefs[i]
+        const mat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color().setRGB(0.38, 1.55, 1.95), transparent: true, opacity: 0.7,
+          blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
+        })
+        const plume = new THREE.Mesh(plumeGeo, mat)
+        plume.position.set(x, y, z)
+        plume.scale.set(sc, sc, sc)
+        group.add(plume)
+        plumes.push({ mesh: plume, base: sc, phase: i * 1.7 })
+      }
+
+      // sweeping searchlight cones under the gondola
+      const beamGeo = new THREE.ConeGeometry(4.8, 26, 18, 1, true)
+      beamGeo.translate(0, -13, 0)
+      const beams = []
+      for (const sx of [-1, 1]) {
+        const pivot = new THREE.Group()
+        pivot.position.set(sx * 0.65, -3.48, 1.6)
+        const mat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color().setRGB(0.36, 1.0, 1.28), transparent: true, opacity: 0.032,
+          blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
+        })
+        const beam = new THREE.Mesh(beamGeo, mat)
+        pivot.add(beam)
+        group.add(pivot)
+        beams.push({ pivot, beam, mat, phase: sx > 0 ? 0.4 : Math.PI + 0.4 })
+      }
+
+      scene.add(group)
+      airship = { group, model, plumes, beams }
+      updateAirship(performance.now() / 1000)
+      if (pendingFocus === 'airship') {
+        pendingFocus = null
+        startFocusRef?.('airship')
+      }
+    }).catch((err) => {
+      console.warn('[city] airship GLB failed to load', err)
+    })
+
+    Promise.all([load(CITY_MODELS.coupe), load(CITY_MODELS.taxi)]).then(([coupeGltf, taxiGltf]) => {
+      if (disposed) return
+      const coupeColors = [0xff445f, 0x3f9eff, 0xe8eef5, 0x39d98a, 0xffb13a, 0x8d6bff, 0x5be7e0, 0xff7a3a]
+      const taxiColors = [0xffb52a, 0x35c9b0, 0xff6a8a, 0xf0e4c6, 0xffc23a, 0x3fa8ff]
+      for (let i = 0; i < 8; i++) {
+        const model = cloneVehicleModel(coupeGltf.scene, coupeColors[i])
+        model.spinX = true
+        model.wheelRadius = 0.36
+        addTrafficVehicle(model, { speed: 7.2 + Math.random() * 3.6 })
+        if (i === 0) heroCar = cars[cars.length - 1]
+      }
+      for (let i = 0; i < 6; i++) {
+        const model = cloneVehicleModel(taxiGltf.scene, taxiColors[i])
+        model.spinX = true
+        model.wheelRadius = 0.35
+        addTrafficVehicle(model, { speed: 6.4 + Math.random() * 3.2 })
+      }
+      if (pendingFocus === 'street' && heroCar) {
+        pendingFocus = null
+        startFocusRef?.('street')
+      }
+    }).catch((err) => {
+      console.warn('[city] vehicle GLB failed to load, using procedural fallback', err)
+      if (!disposed) {
+        addProceduralCarFallback()
+        if (pendingFocus === 'street' && heroCar) {
+          pendingFocus = null
+          startFocusRef?.('street')
         }
       }
+    })
+  }
+
+  const _mrP1 = new THREE.Vector3()
+  const _mrP2 = new THREE.Vector3()
+  function updateMonorail(elapsed) {
+    if (!monorailTrain || !monorailCars.length) return
+    const base = elapsed * monorailTrain.speed + 18
+    for (const car of monorailCars) {
+      const s = base - car.offset
+      monorailPointAt(s, _mrP1)
+      monorailPointAt(s + 0.4, _mrP2)
+      car.group.position.set(_mrP1.x, MONORAIL_Y, _mrP1.z)
+      car.group.rotation.y = Math.atan2(_mrP2.x - _mrP1.x, _mrP2.z - _mrP1.z)
     }
-    cars.forEach((c, i) => { c.id = i })
+  }
+
+  function updateAirship(elapsed) {
+    if (!airship) return
+    const a = elapsed * 0.045 + 0.6
+    const a2 = a + 0.03
+    const y = 36.5 + Math.sin(elapsed * 0.27) * 1.0
+    const x = Math.cos(a) * 48
+    const z = Math.sin(a) * 42
+    airship.group.position.set(x, y, z)
+    airship.group.lookAt(Math.cos(a2) * 48, y, Math.sin(a2) * 42)
+    airship.group.rotateZ(Math.sin(elapsed * 0.22) * 0.045)
+    for (const p of airship.plumes) {
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 11 + p.phase)
+      p.mesh.scale.set(p.base, p.base, p.base * (0.82 + 0.32 * pulse))
+      p.mesh.material.opacity = 0.52 + 0.26 * pulse
+    }
+    for (const b of airship.beams) {
+      b.pivot.rotation.z = Math.sin(elapsed * 0.32 + b.phase) * 0.44
+      b.pivot.rotation.x = Math.cos(elapsed * 0.26 + b.phase) * 0.22
+      b.mat.opacity = 0.026 + 0.014 * (0.5 + 0.5 * Math.sin(elapsed * 1.4 + b.phase))
+    }
   }
 
   function carState(car) {
@@ -2228,16 +2904,16 @@ export function useCityScene(containerRef) {
         if (other.pos !== car.pos || other.dir !== car.dir) continue
         if ((otherVar - myVar) * car.dir <= 0) continue
         const gap = Math.abs(otherVar - myVar)
-        if (gap < 4.5) return { waiting: true, follow: 0 }
-        if (gap < 7) return { waiting: false, follow: other.curSpeed }
+        if (gap < 6.4) return { waiting: true, follow: 0 }
+        if (gap < 10.5) return { waiting: false, follow: other.curSpeed }
         continue
       }
       // perpendicular: crossing point P = (fixed of other, fixed of car)
       const otherDist = Math.abs(otherVar - car.pos)
-      if (otherDist > 2.6) continue
+      if (otherDist > 3.0) continue
       if ((otherVar - car.pos) * other.dir > 0) continue // other already past P
       const myDist = Math.abs(myVar - other.pos)
-      if (myDist > 3.2) continue
+      if (myDist > 4.5) continue
       if ((myVar - other.pos) * car.dir > 0) continue // car already past P
       if (otherDist < myDist - 0.3 || (Math.abs(otherDist - myDist) < 0.3 && other.id > car.id)) {
         return { waiting: true, follow: 0 }
@@ -2268,9 +2944,12 @@ export function useCityScene(containerRef) {
         if (car.group.position.x > 80) car.group.position.x = -80
         if (car.group.position.x < -80) car.group.position.x = 80
       }
-      car.group.position.y = Math.sin(performance.now() * 0.012 + car.pos) * 0.02
-      const spin = (car.curSpeed / 0.22) * delta * car.dir
-      for (const w of car.wheels) w.rotation.z += spin
+      car.group.position.y = Math.sin(performance.now() * 0.012 + car.id * 1.7) * 0.018
+      const spin = (car.curSpeed / car.wheelRadius) * delta * car.dir
+      for (const w of car.wheels) {
+        if (car.spinX) w.rotation.x += spin
+        else w.rotation.z += spin
+      }
     }
   }
 
@@ -2278,6 +2957,10 @@ export function useCityScene(containerRef) {
     disposed = true
     cancelAnimationFrame(frame)
     dispose.onCleanup?.()
+    dispose.onCleanup = null
+    focusController = null
+    startFocusRef = null
+    pendingFocus = null
     if (!scene) return
     stopCameraMove?.()
     orbit?.dispose()
@@ -2286,10 +2969,14 @@ export function useCityScene(containerRef) {
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : []
       for (const m of mats) m?.dispose?.()
     })
+    composer?.passes?.slice().forEach((pass) => pass.dispose?.())
+    composer?.dispose?.()
+    composer = null
+    bloomPass = null
     for (const t of texAssets) t.dispose()
     renderer?.dispose()
     renderer = scene = camera = orbit = null
   }
 
-  return { init, dispose, autoRotate, toggleAutoRotate }
+  return { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey }
 }
