@@ -1179,11 +1179,26 @@ export function useCycladesScene(containerRef) {
 
   // ---------- FPS controller: drag-look + WASD, clamped to WALK_RECTS ----------
 
-  function walkable(x, z) {
+  function pointWalkable(x, z) {
     for (const [x1, x2, z1, z2] of WALK_RECTS) {
-      if (x >= x1 + RADIUS && x <= x2 - RADIUS && z >= z1 + RADIUS && z <= z2 - RADIUS) return true
+      if (x >= x1 && x <= x2 && z >= z1 && z <= z2) return true
     }
     return false
+  }
+
+  // test the player's whole footprint against the raw walk-rect union so overlapping
+  // rects (doorways / alley junctions) never create narrow seams that snag or slow movement
+  const _WALK_SAMPLES = []
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2
+    _WALK_SAMPLES.push([Math.cos(a) * RADIUS, Math.sin(a) * RADIUS])
+  }
+  function walkable(x, z) {
+    if (!pointWalkable(x, z)) return false
+    for (const [ox, oz] of _WALK_SAMPLES) {
+      if (!pointWalkable(x + ox, z + oz)) return false
+    }
+    return true
   }
 
   function cancelSpot() {
@@ -1208,7 +1223,6 @@ export function useCycladesScene(containerRef) {
       ctrl.pos.set(s.x, groundY(s.x, s.z), s.z)
       ctrl.yaw = s.yaw * Math.PI / 180
       ctrl.pitch = s.pitch
-      ctrl.bobAmp = 0
       ctrl.vel.set(0, 0, 0)
       camera.position.set(ctrl.pos.x, ctrl.pos.y + EYE, ctrl.pos.z)
       camera.rotation.set(ctrl.pitch, ctrl.yaw, 0)
@@ -1291,35 +1305,25 @@ export function useCycladesScene(containerRef) {
       _tv.addScaledVector(_fw, f).addScaledVector(_rt, s)
       if (_tv.lengthSq() > 0) _tv.normalize().multiplyScalar(MOVE_SPEED)
     }
-    const k = 1 - Math.exp(-10 * dt)
+    const k = 1 - Math.exp(-14 * dt)
     ctrl.vel.lerp(_tv, k)
 
-    let nx = ctrl.pos.x + ctrl.vel.x * dt
-    let nz = ctrl.pos.z + ctrl.vel.z * dt
+    const nx = ctrl.pos.x + ctrl.vel.x * dt
+    const nz = ctrl.pos.z + ctrl.vel.z * dt
     if (walkable(nx, nz)) {
       ctrl.pos.x = nx
       ctrl.pos.z = nz
     } else if (walkable(nx, ctrl.pos.z)) {
       ctrl.pos.x = nx
-      ctrl.vel.z *= 0.4
     } else if (walkable(ctrl.pos.x, nz)) {
       ctrl.pos.z = nz
-      ctrl.vel.x *= 0.4
-    } else {
-      ctrl.vel.set(0, 0, 0)
     }
 
-    // subtle head bob tied to actual speed
-    const sp = ctrl.vel.length()
-    const targetAmp = sp > 0.25 ? Math.min(sp / MOVE_SPEED, 1) * 0.032 : 0
-    ctrl.bobAmp += (targetAmp - ctrl.bobAmp) * Math.min(1, 8 * dt)
-    ctrl.bob += dt * (2.0 + sp * 1.9)
-
-    // follow the ground height (stairs ramp, beach) with smoothing
+    // follow the ground height smoothly (stairs ramp, beach); no head bob for comfortable walking
     const gy = groundY(ctrl.pos.x, ctrl.pos.z)
-    ctrl.pos.y += (gy - ctrl.pos.y) * Math.min(1, 10 * dt)
+    ctrl.pos.y += (gy - ctrl.pos.y) * Math.min(1, 12 * dt)
 
-    camera.position.set(ctrl.pos.x, ctrl.pos.y + EYE + Math.sin(ctrl.bob * 2) * ctrl.bobAmp, ctrl.pos.z)
+    camera.position.set(ctrl.pos.x, ctrl.pos.y + EYE, ctrl.pos.z)
     camera.rotation.set(ctrl.pitch, ctrl.yaw, 0)
   }
 
