@@ -1,27 +1,21 @@
 <template>
   <div ref="containerRef" class="scene-container">
+    <div class="fade-veil" :class="{ active: spotFade }"></div>
     <div class="overlay">
-      <h1 class="title">Space</h1>
+      <h1 class="title">Starfall Terminus</h1>
       <p class="subtitle">
-        <span class="icon">🖱</span> Drag to rotate &nbsp;·&nbsp;
-        <span class="icon">🔍</span> Scroll to zoom &nbsp;·&nbsp;
-        <span class="icon">⌨️</span> WASD move · ←→ rotate · ↑↓ lift
+        <span class="icon">🖱</span> Drag to look &nbsp;·&nbsp;
+        <span class="icon">⌨️</span> WASD run · ←→↑↓ look
       </p>
-      <div class="control-row">
-        <button class="rotate-btn" @click="toggleAutoRotate">
-          <span class="icon">{{ autoRotate ? '⏸' : '▶' }}</span>
-          Auto-rotate {{ autoRotate ? 'OFF' : 'ON' }}
-        </button>
-      </div>
       <div class="view-bar">
         <button
-          v-for="view in VIEWS"
-          :key="view.key"
+          v-for="spot in SPOTS"
+          :key="spot.key"
           class="view-btn"
-          :class="{ active: focusKey === view.key }"
-          @click="focusOn(view.key)"
+          :class="{ active: spotKey === spot.key }"
+          @click="spotOn(spot.key)"
         >
-          {{ view.label }}
+          {{ spot.label }}
         </button>
       </div>
     </div>
@@ -32,15 +26,15 @@
 import { useSpaceScene } from '../composables/useSpaceScene'
 
 const containerRef = ref(null)
-const { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey } = useSpaceScene(containerRef)
+const { init, dispose, spotOn, spotKey, spotFade } = useSpaceScene(containerRef)
 
-const VIEWS = [
-  { key: 'overview', label: 'Overview' },
-  { key: 'planet', label: 'Planet' },
-  { key: 'ring', label: 'Ring' },
-  { key: 'outpost', label: 'Outpost' },
-  { key: 'ms', label: 'MS-01' },
-  { key: 'squadron', label: 'Squadron' }
+const SPOTS = [
+  { key: 'arrival', label: 'Arrival' },
+  { key: 'observatory', label: 'Observatory' },
+  { key: 'gate', label: 'Gate' },
+  { key: 'docking', label: 'Docking' },
+  { key: 'core', label: 'Core' },
+  { key: 'deepfield', label: 'Deep Field' }
 ]
 
 onMounted(() => {
@@ -60,6 +54,20 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.fade-veil {
+  position: absolute;
+  inset: 0;
+  background: #050612;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+  z-index: 20;
+}
+
+.fade-veil.active {
+  opacity: 1;
+}
+
 .overlay {
   position: absolute;
   top: 0;
@@ -68,7 +76,7 @@ onBeforeUnmount(() => {
   padding: 2rem;
   pointer-events: none;
   z-index: 10;
-  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.5), transparent);
+  background: linear-gradient(to bottom, rgba(4, 5, 20, 0.58), transparent);
 }
 
 .title {
@@ -82,7 +90,7 @@ onBeforeUnmount(() => {
 .subtitle {
   margin-top: 0.5rem;
   font-size: 0.9rem;
-  color: rgba(255, 255, 255, 0.6);
+  color: rgba(255, 255, 255, 0.78);
   text-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
 }
 
@@ -90,48 +98,21 @@ onBeforeUnmount(() => {
   font-size: 1rem;
 }
 
-.rotate-btn {
-  margin-top: 0.8rem;
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.4rem 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  border-radius: 0.5rem;
-  background: rgba(0, 0, 0, 0.3);
-  color: rgba(255, 255, 255, 0.8);
-  font-size: 0.8rem;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-
-.rotate-btn:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.4);
-}
-
-.control-row {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
 .view-bar {
-  margin-top: 0.55rem;
+  margin-top: 0.85rem;
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
-  max-width: 36rem;
+  max-width: 38rem;
   pointer-events: auto;
 }
 
 .view-btn {
-  padding: 0.34rem 0.72rem;
-  border: 1px solid rgba(150, 210, 255, 0.22);
+  padding: 0.34rem 0.76rem;
+  border: 1px solid rgba(120, 200, 255, 0.3);
   border-radius: 999px;
-  background: rgba(8, 16, 28, 0.42);
-  color: rgba(214, 232, 250, 0.72);
+  background: rgba(8, 14, 34, 0.5);
+  color: rgba(224, 242, 255, 0.86);
   font-size: 0.74rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -142,15 +123,15 @@ onBeforeUnmount(() => {
 
 .view-btn:hover {
   color: #fff;
-  border-color: rgba(150, 220, 255, 0.55);
-  background: rgba(40, 80, 120, 0.35);
+  border-color: rgba(255, 196, 110, 0.62);
+  background: rgba(42, 54, 126, 0.52);
 }
 
 .view-btn.active {
-  color: #06121d;
-  background: linear-gradient(180deg, #a9eaff, #6cc4ee);
-  border-color: rgba(190, 238, 255, 0.9);
-  box-shadow: 0 0 16px rgba(110, 205, 255, 0.35);
+  color: #071422;
+  background: linear-gradient(180deg, #c9f4ff, #6fd8ff);
+  border-color: rgba(210, 246, 255, 0.94);
+  box-shadow: 0 0 16px rgba(92, 214, 255, 0.42);
 }
 
 @media (max-width: 640px) {
@@ -163,7 +144,7 @@ onBeforeUnmount(() => {
   }
 
   .view-btn {
-    padding: 0.32rem 0.62rem;
+    padding: 0.32rem 0.64rem;
     font-size: 0.68rem;
   }
 }
