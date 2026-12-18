@@ -1,27 +1,21 @@
 <template>
   <div ref="containerRef" class="scene-container">
+    <div class="fade-veil" :class="{ active: spotFade }"></div>
     <div class="overlay">
-      <h1 class="title">Aurora Fjord</h1>
+      <h1 class="title">Aurora Fjord Walk</h1>
       <p class="subtitle">
-        <span class="icon">🖱</span> Drag to rotate &nbsp;·&nbsp;
-        <span class="icon">🔍</span> Scroll to zoom &nbsp;·&nbsp;
-        <span class="icon">⌨️</span> WASD move · ←→ rotate · ↑↓ lift
+        <span class="icon">🖱</span> Drag to look &nbsp;·&nbsp;
+        <span class="icon">⌨️</span> WASD run · ←→↑↓ look
       </p>
-      <div class="control-row">
-        <button class="rotate-btn" @click="toggleAutoRotate">
-          <span class="icon">{{ autoRotate ? '⏸' : '▶' }}</span>
-          Auto-rotate {{ autoRotate ? 'OFF' : 'ON' }}
-        </button>
-      </div>
       <div class="view-bar">
         <button
-          v-for="view in VIEWS"
-          :key="view.key"
+          v-for="spot in SPOTS"
+          :key="spot.key"
           class="view-btn"
-          :class="{ active: focusKey === view.key }"
-          @click="focusOn(view.key)"
+          :class="{ active: spotKey === spot.key }"
+          @click="spotOn(spot.key)"
         >
-          {{ view.label }}
+          {{ spot.label }}
         </button>
       </div>
     </div>
@@ -32,12 +26,12 @@
 import { useArcticScene } from '../composables/useArcticScene'
 
 const containerRef = ref(null)
-const { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey } = useArcticScene(containerRef)
+const { init, dispose, spotOn, spotKey, spotFade } = useArcticScene(containerRef)
 
-const VIEWS = [
-  { key: 'overview', label: 'Overview' },
-  { key: 'aurora', label: 'Aurora' },
+const SPOTS = [
+  { key: 'overlook', label: 'Overlook' },
   { key: 'camp', label: 'Camp' },
+  { key: 'fjord', label: 'Fjord' },
   { key: 'glacier', label: 'Glacier' },
   { key: 'seals', label: 'Seals' },
   { key: 'orca', label: 'Orca' }
@@ -60,6 +54,20 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.fade-veil {
+  position: absolute;
+  inset: 0;
+  background: #06121a;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+  z-index: 20;
+}
+
+.fade-veil.active {
+  opacity: 1;
+}
+
 .overlay {
   position: absolute;
   top: 0;
@@ -68,7 +76,7 @@ onBeforeUnmount(() => {
   padding: 2rem;
   pointer-events: none;
   z-index: 10;
-  background: linear-gradient(to bottom, rgba(0, 8, 14, 0.55), transparent);
+  background: linear-gradient(to bottom, rgba(4, 14, 20, 0.55), transparent);
 }
 
 .title {
@@ -82,7 +90,7 @@ onBeforeUnmount(() => {
 .subtitle {
   margin-top: 0.5rem;
   font-size: 0.9rem;
-  color: rgba(255, 255, 255, 0.7);
+  color: rgba(255, 255, 255, 0.78);
   text-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
 }
 
@@ -90,35 +98,8 @@ onBeforeUnmount(() => {
   font-size: 1rem;
 }
 
-.control-row {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.rotate-btn {
-  margin-top: 0.8rem;
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.4rem 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  border-radius: 0.5rem;
-  background: rgba(0, 0, 0, 0.3);
-  color: rgba(255, 255, 255, 0.8);
-  font-size: 0.8rem;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-
-.rotate-btn:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.4);
-}
-
 .view-bar {
-  margin-top: 0.6rem;
+  margin-top: 0.85rem;
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
@@ -127,11 +108,11 @@ onBeforeUnmount(() => {
 }
 
 .view-btn {
-  padding: 0.34rem 0.72rem;
-  border: 1px solid rgba(150, 255, 222, 0.22);
+  padding: 0.34rem 0.76rem;
+  border: 1px solid rgba(150, 255, 222, 0.26);
   border-radius: 999px;
-  background: rgba(6, 20, 24, 0.45);
-  color: rgba(214, 246, 236, 0.74);
+  background: rgba(6, 20, 24, 0.46);
+  color: rgba(214, 246, 236, 0.82);
   font-size: 0.74rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -142,15 +123,15 @@ onBeforeUnmount(() => {
 
 .view-btn:hover {
   color: #fff;
-  border-color: rgba(165, 255, 226, 0.55);
-  background: rgba(30, 92, 82, 0.4);
+  border-color: rgba(165, 255, 226, 0.6);
+  background: rgba(30, 92, 82, 0.42);
 }
 
 .view-btn.active {
   color: #041410;
   background: linear-gradient(180deg, #b8ffe7, #65d8ba);
-  border-color: rgba(200, 255, 238, 0.9);
-  box-shadow: 0 0 16px rgba(102, 232, 196, 0.35);
+  border-color: rgba(200, 255, 238, 0.94);
+  box-shadow: 0 0 16px rgba(102, 232, 196, 0.4);
 }
 
 @media (max-width: 640px) {
@@ -163,7 +144,7 @@ onBeforeUnmount(() => {
   }
 
   .view-btn {
-    padding: 0.32rem 0.62rem;
+    padding: 0.32rem 0.64rem;
     font-size: 0.68rem;
   }
 }
