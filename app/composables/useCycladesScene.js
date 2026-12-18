@@ -1205,7 +1205,6 @@ export function useCycladesScene(containerRef) {
     for (const t of spotTimers) clearTimeout(t)
     spotTimers = []
     spotFade.value = false
-    ctrl.vel.set(0, 0, 0)
     if (spotKey.value !== 'free') spotKey.value = 'free'
   }
 
@@ -1239,11 +1238,12 @@ export function useCycladesScene(containerRef) {
     const isEditable = (t) => t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)
     const onKeyDown = (e) => {
       if (isEditable(e.target)) return
-      if (MOVE_CODES.has(e.code)) {
-        ctrl.keys.add(e.code)
-        cancelSpot()
-        e.preventDefault()
-      }
+      if (!MOVE_CODES.has(e.code)) return
+      e.preventDefault()
+      // ignore OS auto-repeat: re-running cancelSpot on every repeat used to zero velocity
+      if (e.repeat || ctrl.keys.has(e.code)) return
+      ctrl.keys.add(e.code)
+      cancelSpot()
     }
     const onKeyUp = (e) => ctrl.keys.delete(e.code)
     const onBlur = () => ctrl.keys.clear()
