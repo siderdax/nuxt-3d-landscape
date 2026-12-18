@@ -1,27 +1,21 @@
 <template>
   <div ref="containerRef" class="scene-container">
+    <div class="fade-veil" :class="{ active: spotFade }"></div>
     <div class="overlay">
-      <h1 class="title">Ocean</h1>
+      <h1 class="title">Ocean Walk</h1>
       <p class="subtitle">
-        <span class="icon">🖱</span> Drag to rotate &nbsp;·&nbsp;
-        <span class="icon">🔍</span> Scroll to zoom &nbsp;·&nbsp;
-        <span class="icon">⌨️</span> WASD move · ←→ rotate · ↑↓ lift
+        <span class="icon">🖱</span> Drag to look &nbsp;·&nbsp;
+        <span class="icon">⌨️</span> WASD run · ←→↑↓ look
       </p>
-      <div class="control-row">
-        <button class="rotate-btn" @click="toggleAutoRotate">
-          <span class="icon">{{ autoRotate ? '⏸' : '▶' }}</span>
-          Auto-rotate {{ autoRotate ? 'OFF' : 'ON' }}
-        </button>
-      </div>
       <div class="view-bar">
         <button
-          v-for="view in VIEWS"
-          :key="view.key"
+          v-for="spot in SPOTS"
+          :key="spot.key"
           class="view-btn"
-          :class="{ active: focusKey === view.key }"
-          @click="focusOn(view.key)"
+          :class="{ active: spotKey === spot.key }"
+          @click="spotOn(spot.key)"
         >
-          {{ view.label }}
+          {{ spot.label }}
         </button>
       </div>
     </div>
@@ -32,15 +26,15 @@
 import { useOceanScene } from '../composables/useOceanScene'
 
 const containerRef = ref(null)
-const { init, dispose, autoRotate, toggleAutoRotate, focusOn, focusKey } = useOceanScene(containerRef)
+const { init, dispose, spotOn, spotKey, spotFade } = useOceanScene(containerRef)
 
-const VIEWS = [
-  { key: 'overview', label: 'Overview' },
-  { key: 'lagoon', label: 'Lagoon' },
-  { key: 'lighthouse', label: 'Lighthouse' },
+const SPOTS = [
+  { key: 'arrival', label: 'Arrival' },
   { key: 'harbor', label: 'Harbor' },
-  { key: 'turtle', label: 'Turtle' },
-  { key: 'reef', label: 'Reef' }
+  { key: 'lighthouse', label: 'Lighthouse' },
+  { key: 'lagoon', label: 'Lagoon' },
+  { key: 'sunset', label: 'Sunset' },
+  { key: 'cove', label: 'Cove' }
 ]
 
 onMounted(() => {
@@ -60,6 +54,20 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.fade-veil {
+  position: absolute;
+  inset: 0;
+  background: #1a0f12;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+  z-index: 20;
+}
+
+.fade-veil.active {
+  opacity: 1;
+}
+
 .overlay {
   position: absolute;
   top: 0;
@@ -68,7 +76,7 @@ onBeforeUnmount(() => {
   padding: 2rem;
   pointer-events: none;
   z-index: 10;
-  background: linear-gradient(to bottom, rgba(12, 6, 24, 0.5), transparent);
+  background: linear-gradient(to bottom, rgba(16, 8, 26, 0.52), transparent);
 }
 
 .title {
@@ -90,36 +98,8 @@ onBeforeUnmount(() => {
   font-size: 1rem;
 }
 
-.control-row {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.rotate-btn {
-  margin-top: 0.8rem;
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.4rem 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  border-radius: 0.5rem;
-  background: rgba(16, 10, 30, 0.34);
-  color: rgba(255, 250, 245, 0.86);
-  font-size: 0.8rem;
-  cursor: pointer;
-  backdrop-filter: blur(6px);
-  transition: all 0.2s;
-}
-
-.rotate-btn:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.45);
-}
-
 .view-bar {
-  margin-top: 0.6rem;
+  margin-top: 0.85rem;
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
@@ -128,11 +108,11 @@ onBeforeUnmount(() => {
 }
 
 .view-btn {
-  padding: 0.34rem 0.72rem;
-  border: 1px solid rgba(255, 196, 140, 0.3);
+  padding: 0.34rem 0.76rem;
+  border: 1px solid rgba(255, 196, 140, 0.34);
   border-radius: 999px;
-  background: rgba(26, 14, 14, 0.42);
-  color: rgba(255, 242, 228, 0.82);
+  background: rgba(28, 15, 16, 0.44);
+  color: rgba(255, 244, 230, 0.86);
   font-size: 0.74rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -143,15 +123,15 @@ onBeforeUnmount(() => {
 
 .view-btn:hover {
   color: #fff;
-  border-color: rgba(255, 224, 180, 0.6);
-  background: rgba(120, 66, 36, 0.44);
+  border-color: rgba(255, 224, 180, 0.65);
+  background: rgba(120, 66, 36, 0.46);
 }
 
 .view-btn.active {
   color: #211004;
   background: linear-gradient(180deg, #ffe4ae, #ffab62);
-  border-color: rgba(255, 238, 212, 0.92);
-  box-shadow: 0 0 16px rgba(255, 160, 84, 0.38);
+  border-color: rgba(255, 238, 212, 0.94);
+  box-shadow: 0 0 16px rgba(255, 160, 84, 0.4);
 }
 
 @media (max-width: 640px) {
@@ -164,7 +144,7 @@ onBeforeUnmount(() => {
   }
 
   .view-btn {
-    padding: 0.32rem 0.62rem;
+    padding: 0.32rem 0.64rem;
     font-size: 0.68rem;
   }
 }
