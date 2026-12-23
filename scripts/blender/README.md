@@ -1,6 +1,6 @@
 # Blender hero assets
 
-These scripts build the Blender-authored GLB assets used by `app/composables/useCityScene.js` and `app/composables/useScene.js` (landscape).
+These scripts build the Blender-authored GLB assets used by the scenes in `app/composables/`.
 
 ## City
 
@@ -34,9 +34,25 @@ These scripts build the Blender-authored GLB assets used by `app/composables/use
 
 | Script | Output |
 | --- | --- |
-| `build_cyclades_windmill.py` | `public/models/cyclades/cyclades-windmill.glb` — whitewashed Cycladic windmill with conical thatch roof, blue door/shutters, glowing window, and separate rotating `WindmillSails` node |
+| `build_cyclades_village.py` | `public/models/cyclades/cyclades-village.glb` + `cyclades-village-light.webp` — the whole static village (houses, church, bell tower, stairs, joinery, taverna, pots, cliffs, cove, windmill) with sky, lantern and bounce light baked by Cycles |
+| `build_cyclades_animals.py` | `public/models/cyclades/cyclades-animals.glb` — pack donkey and three cats (`Donkey`, `CatSit`, `CatLoaf`, `CatWalk`), each one seamless mesh polygonised from a signed distance field |
 | `build_cyclades_caique.py` | `public/models/cyclades/cyclades-caique.glb` — traditional Greek kaiki fishing boat with blue hull, cream/coral strakes, wheelhouse, mast/boom, furled sail, lanterns and fishing gear |
-| `build_cyclades_donkey.py` | `public/models/cyclades/cyclades-donkey.glb` — island donkey with saddle blanket, flower/orange panniers and halter, with separate animated `DonkeyHead` and `DonkeyTail` nodes |
+
+The village build is split in three files: `cyclades_common.py` (mesh primitives, in Three.js coordinates), `build_cyclades_village.py` (layout and modelling) and `cyclades_bake.py` (booleans, lightmap UVs, baking and the quantised GLB writer). It runs headless:
+
+```bash
+B="blender -b --factory-startup -P scripts/blender/build_cyclades_village.py --"
+$B --nobake --render --out /tmp/ --views street,plaza   # quick look at the geometry, about a minute
+$B --samples 72 --lm 3072                               # full bake and export, about 20 minutes on 4 cores
+node scripts/blender/pack_glb.mjs public/models/cyclades/cyclades-village.glb   # meshopt, about 60% smaller
+```
+
+It needs `scripts/blender/.cache/sky.f32`, the runtime sky as a float map; `export_cyclades_sky.mjs` writes it. `pack_glb.mjs` also applies to `cyclades-animals.glb`; the scene's loader has the meshopt decoder. Things the two sides must agree on:
+
+- `beach_h()` in the village script and `beachHeight()` in `app/models/cyclades/water.js` are the same function.
+- The sun's direction, colour and strength (5.0) match `SUN_DIR` in `sky.js` and `addSun()` in `useCycladesScene.js`. The sun's direct light is not baked; the shadow map adds it.
+- Material names pick the runtime material in `app/models/cyclades/surfaces.js`. `Plaster`, `Paving`, `Rock` and `Sand` use the lightmap (`TEXCOORD_1`), everything else the `_LIGHT` vertex attribute (square root of light / `lightScale`).
+- `scene.extras.anchors` lists where the runtime plants pots, vines and laundry. New furniture on a walkable floor also needs an entry in `BLOCK_RECTS` / `BLOCK_CIRCLES`.
 
 `city_common.py` holds the shared modelling helpers (materials, superellipse lofting, bevelled primitives, prism extrusions, wheel builder and GLB export).
 
@@ -48,7 +64,7 @@ These scripts build the Blender-authored GLB assets used by `app/composables/use
 - Emissive materials (`LightWhite`, `LightRed`, `NeonCyan`, `NeonPink`, `RoofSign`, `ThrusterGlow`, `GlassLit`) are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
 - Lake buildings front toward `-Y` in Blender (`+Z` in Three.js), and the launch/canoe bow points toward `-Y`. Lake emissive materials (`GlassWarm`, `Bulb`, `Lantern`) bloom via the landscape composer; smoke and wake sprites are added procedurally at runtime.
 - Ocean assets follow the same Z-up, forward-toward-`-Y` convention (dock steps at `+Y` shore end, dock extends toward `-Y`; hut front faces `-Y`; sloop/buoy origin at the waterline). Ocean emissive materials (`LanternGlow`, `GlassWarm`) feed the bloom composer; dock/hut/sloop/buoy point lights, chimney smoke and perched gulls are attached at runtime.
-- Cyclades assets face `-Y` in Blender (`+Z` in Three.js). `WindmillSails` is a separate node whose pivot is the hub so it can spin around its local Z axis; `DonkeyHead` and `DonkeyTail` use pivot origins at the neck/tail base so the runtime can nod and swish them. Emissive `CycGlassWarm`/`LanternGlow` materials and the runtime-tinted `CycSailCanvas`/`FurledCanvas` feed the dusk bloom pass.
+- The caique and the animals face `-Y` in Blender (`+Z` in Three.js). The windmill's `Sails` node pivots on the hub and spins around its local Z axis; heads, ears and tails of the animals are bent in the vertex shader (`app/models/cyclades/animals.js`), so they need no separate nodes. `FurledCanvas` and `LanternGlow` on the caique are emissive and feed the bloom pass.
 
 ## Rebuilding
 
