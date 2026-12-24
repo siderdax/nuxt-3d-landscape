@@ -4,6 +4,33 @@ import * as THREE from 'three'
 
 const v3 = (a) => a.map((v) => v.toFixed(4)).join(', ')
 
+// smoke left behind by something that moves: emit(x, y, z) sets the source, puffs stay where they were born
+export function createTrail({ count = 60, life = 9, size = [0.25, 2.4], rise = 0.5, wind = [0.3, 0, 0.1], color = [0.5, 0.5, 0.52], opacity = 0.3, order = 9 }) {
+  const g = new THREE.BufferGeometry(), puff = puffTexture(), born = new Float32Array(count * 4).fill(-99), seed = new Float32Array(count)
+  for (let i = 0; i < count; i++) seed[i] = Math.random()
+  const attr = new THREE.BufferAttribute(born, 4).setUsage(THREE.DynamicDrawUsage)
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3)); g.setAttribute('aBorn', attr); g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1))
+  const m = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, uniforms: { uT: { value: 0 }, uH: { value: 720 }, tPuff: { value: puff } },
+    vertexShader: /* glsl */ `attribute vec4 aBorn; attribute float aSeed; uniform float uT, uH; varying float vA; varying vec2 vR;
+      void main() { float f = clamp((uT - aBorn.w) / ${life.toFixed(2)}, 0.0, 1.0), a = aSeed * 6.2832, e = 1.0 - (1.0 - f) * (1.0 - f);
+        vec3 p = aBorn.xyz + vec3(${v3(wind)}) * f * ${life.toFixed(2)} + vec3(cos(a) * 0.35 * e, ${(rise * life).toFixed(3)} * e * (0.7 + 0.5 * aSeed), sin(a) * 0.35 * e);
+        vA = f < 1.0 ? smoothstep(0.0, 0.06, f) * pow(1.0 - f, 1.5) * ${opacity.toFixed(3)} : 0.0; vR = vec2(cos(a + f * 2.0), sin(a + f * 2.0));
+        vec4 mv = viewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = vA > 0.0 ? min(mix(${size[0].toFixed(3)}, ${size[1].toFixed(3)}, e) * uH * 0.7 / max(-mv.z, 0.1), 420.0) : 0.0; }`,
+    fragmentShader: `uniform sampler2D tPuff; varying float vA; varying vec2 vR; void main() { vec2 q = (gl_PointCoord - 0.5) * 2.0; q = mat2(vR.x, -vR.y, vR.y, vR.x) * q; gl_FragColor = vec4(${v3(color)}, texture2D(tPuff, q * 0.5 + 0.5).r * vA); }`
+  })
+  const points = new THREE.Points(g, m)
+  points.frustumCulled = false
+  points.renderOrder = order
+  points.layers.set(1)
+  let next = 0, slot = 0
+  return {
+    points, setHeight(h) { m.uniforms.uH.value = h },
+    emit(x, y, z, t) { if (t < next) return; next = t + life / count; born.set([x, y, z, t], slot * 4); slot = (slot + 1) % count; attr.needsUpdate = true },
+    update(t) { m.uniforms.uT.value = t }, dispose() { puff.dispose() }
+  }
+}
+
 // drops thrown up where something breaks the surface; fire(x, y, z, t, strength)
 export function createSplash({ color = [1.25, 0.98, 0.88] } = {}) {
   const N = 90, G = 4, seed = new Float32Array(N * G * 3), slot = new Float32Array(N * G)

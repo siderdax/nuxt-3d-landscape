@@ -125,6 +125,56 @@ function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4]
   return m
 }
 
+// The same look for scenes with tens of thousands of cards: light and shadow are worked out per
+// vertex (cards are small and have no normal map), so overlapping leaves cost one texture read each.
+function lightCardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4], back = [1.05, 1.0, 0.55], through = 1, sheen = [0.4, 0.45, 0.55], alphaTest = 0.42 }) {
+  const v3 = (a) => `vec3(${a.map((v) => v.toFixed(3)).join(', ')})`
+  const m = new THREE.ShaderMaterial({
+    name: 'card-' + name, side: THREE.DoubleSide, lights: true, alphaToCoverage: true,
+    uniforms: { ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights), tAtlas: { value: atlas }, uTime },
+    vertexShader: /* glsl */ `
+      attribute vec3 aLight; attribute vec4 aCard, aRect; uniform float uTime; varying vec2 vAt; varying vec3 vShade;
+      ${WIND}
+      #if NUM_DIR_LIGHTS > 0
+        struct DirectionalLight { vec3 direction; vec3 color; }; uniform DirectionalLight directionalLights[NUM_DIR_LIGHTS];
+      #endif
+      #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+        uniform mat4 directionalShadowMatrix[NUM_DIR_LIGHT_SHADOWS]; uniform highp sampler2DShadow directionalShadowMap[NUM_DIR_LIGHT_SHADOWS];
+        float sunAt(vec3 p) { vec3 c = (directionalShadowMatrix[0] * vec4(p, 1.0)).xyz; if (min(c.x, c.y) < 0.0 || max(c.x, max(c.y, c.z)) > 1.0) return 1.0; c.z -= 0.0006;
+          return (textureLod(directionalShadowMap[0], c, 0.0) + textureLod(directionalShadowMap[0], c + vec3(0.0005, 0.0007, 0.0), 0.0) + textureLod(directionalShadowMap[0], c - vec3(0.0004, -0.0006, 0.0), 0.0)) / 3.0; }
+      #else
+        float sunAt(vec3 p) { return 1.0; }
+      #endif
+      void main() {
+        vAt = aRect.xy + vec2(uv.x, 1.0 - uv.y) * aRect.zw;
+        vec3 n = normalize(mix(normal + vec3(0.0, aCard.z * uv.y, 0.0), vec3(position.x * 1.3, position.y * 1.1, 0.55), ${round.toFixed(2)})), transformed = position;
+        ${DROOP}
+        mat3 im = mat3(instanceMatrix); n /= vec3(dot(im[0], im[0]), dot(im[1], im[1]), dot(im[2], im[2])); vec3 N = normalize(mat3(modelMatrix) * im * n), F = mat3(modelMatrix) * im[2];
+        vec4 w = instanceMatrix * vec4(transformed, 1.0); w.xyz += windAt(w.xyz, uTime) * aCard.x * (0.3 + uv.y); w = modelMatrix * w; gl_Position = projectionMatrix * viewMatrix * w;
+        vec3 V = normalize(cameraPosition - w.xyz); if (dot(F, cameraPosition - (modelMatrix * instanceMatrix * vec4(0.0, 0.5, 0.0, 1.0)).xyz) < 0.0) N = -N;
+        vec3 c = aLight * (0.72 + 0.38 * dot(N, normalize(${v3(sky)}))) + aLight * ${v3(sheen)} * 0.05;
+        #if NUM_DIR_LIGHTS > 0
+          vec3 L = normalize((vec4(directionalLights[0].direction, 0.0) * viewMatrix).xyz); float sh = sunAt(w.xyz + L * 0.06), t = clamp(-dot(N, L), 0.0, 1.0) * 0.55 + pow(clamp(dot(-V, L), 0.0, 1.0), 5.0) * 0.7;
+          c += directionalLights[0].color * sh * RECIPROCAL_PI * (max(dot(N, L), 0.0) + ${v3(back)} * t * aCard.y * ${through.toFixed(2)});
+        #endif
+        #ifdef USE_INSTANCING_COLOR
+          c *= instanceColor.rgb;
+        #endif
+        vShade = c;
+      }`,
+    fragmentShader: /* glsl */ `uniform sampler2D tAtlas; varying vec2 vAt; varying vec3 vShade;
+      void main() { vec4 c = texture2D(tAtlas, vAt); float a = c.a;
+        #ifdef ALPHA_TO_COVERAGE
+          a = smoothstep(${alphaTest.toFixed(3)}, ${alphaTest.toFixed(3)} + max(fwidth(a), 1e-3), a);
+        #else
+          a = step(${alphaTest.toFixed(3)}, a);
+        #endif
+        if (a <= 0.0) discard; gl_FragColor = vec4(c.rgb * vShade, a); }`
+  })
+  m.defines = { RECIPROCAL_PI: '0.3183098861837907' }
+  return m
+}
+
 function depthMaterial(atlas) {
   const m = new THREE.MeshDepthMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide })
   m.onBeforeCompile = (s) => {
@@ -148,12 +198,12 @@ const _up = new THREE.Vector3(0, 1, 0)
 
 // chunk(p) names the draw call a card belongs to, so whole areas can be culled
 export function createCards({ name, cells, grid = 4, cell = 256, seed = 77, uTime, lightScale = 2, segments = [2, 2], bend, curl, look = {}, chunk = () => 'all' }) {
-  const atlas = paintAtlas(cells, grid, cell, seed), mat = cardMaterial(name, atlas, uTime, look), depth = depthMaterial(atlas), geo = cardGeometry(segments, bend, curl)
+  const atlas = Object.assign(paintAtlas(cells, grid, cell, seed), look.fast ? { anisotropy: 1 } : null), mat = (look.fast ? lightCardMaterial : cardMaterial)(name, atlas, uTime, look), depth = depthMaterial(atlas), geo = cardGeometry(segments, bend, curl)
   const r = rng(seed * 31 + 7), chunks = new Map(), bark = new Map(), o = new THREE.Object3D(), v = new THREE.Vector3(), col = new THREE.Color()
   const rect = Object.fromEntries(Object.entries(cells).map(([k, { at, span = [1, 1] }]) => [k, [(at[0] + 0.01) / grid, (at[1] + 0.01) / grid, (span[0] - 0.02) / grid, (span[1] - 0.02) / grid]]))
 
   // p: base of the card; dir: where it faces; up: the way it grows (defaults to a random roll when round)
-  function card(p, dir, size, kind, light, { tint = '#ffffff', sway = 0.02, tip = 1, roll = r() * TAU, droop = 0, up = _up, vary = 0.28, centre = true } = {}) {
+  function card(p, dir, size, kind, light, { tint = '#ffffff', sway = 0.02, tip = 1, roll = r() * TAU, droop = 0, up = _up, vary = 0.28, centre = true, thin = 0 } = {}) {
     const key = chunk(p)
     if (!chunks.has(key)) chunks.set(key, [])
     const [w, h] = Array.isArray(size) ? size : [size, size]
@@ -164,7 +214,7 @@ export function createCards({ name, cells, grid = 4, cell = 256, seed = 77, uTim
     o.scale.set(w, h, Math.sqrt(w * h))
     if (centre) o.translateY(-h / 2)
     o.updateMatrix()
-    chunks.get(key).push({ m: o.matrix.clone(), c: col.set(tint).multiplyScalar(1 - vary / 2 + r() * vary).clone(), l: [light.r, light.g, light.b], a: [sway, tip, droop, r()], q: rect[kind] })
+    chunks.get(key).push({ m: o.matrix.clone(), c: col.set(tint).multiplyScalar(1 - vary / 2 + r() * vary).clone(), l: [light.r, light.g, light.b], a: [sway, tip, droop, r()], q: rect[kind], thin: thin && thin * (0.02 + 0.98 * r()) })
   }
   const dirIn = (y0 = -1, y1 = 1) => { const a = r() * TAU, y = y0 + (y1 - y0) * r(), q = Math.sqrt(Math.max(0, 1 - y * y)); return new THREE.Vector3(Math.cos(a) * q, y, Math.sin(a) * q) }
 
@@ -206,6 +256,7 @@ export function createCards({ name, cells, grid = 4, cell = 256, seed = 77, uTim
     const group = new THREE.Group()
     let cards = 0
     for (const [key, list] of chunks) {
+      list.sort((a, b) => a.thin - b.thin) // cards that may be left out far away come last
       const m = new THREE.InstancedMesh(geo.clone(), mat, list.length), n = list.length
       const L = new Float32Array(n * 3), A = new Float32Array(n * 4), Q = new Float32Array(n * 4)
       list.forEach((e, i) => { m.setMatrixAt(i, e.m); m.setColorAt(i, e.c); L.set(e.l, i * 3); A.set(e.a, i * 4); Q.set(e.q, i * 4) })
@@ -218,6 +269,8 @@ export function createCards({ name, cells, grid = 4, cell = 256, seed = 77, uTim
       m.name = `${name}-${key}`
       m.computeBoundingSphere()
       m.boundingSphere.radius += cullPad
+      m.userData.keep = list.findIndex((e) => e.thin > 0)
+      m.userData.all = n
       group.add(m)
       cards += n
     }
@@ -231,7 +284,16 @@ export function createCards({ name, cells, grid = 4, cell = 256, seed = 77, uTim
     chunks.clear()
     bark.clear()
     group.traverse((q) => q.layers.set(layer))
-    return Object.assign(group, { cards })
+    // small plants thin out with distance: all of them up to `near`, the share `least` from `far` on
+    const thin = (camera, near = 12, far = 46, least = 0.3) => {
+      for (const m of group.children) {
+        const { keep, all } = m.userData
+        if (!all || keep < 0) continue
+        const d = camera.position.distanceTo(m.boundingSphere.center) - m.boundingSphere.radius * 0.7
+        m.count = keep + Math.round((all - keep) * THREE.MathUtils.lerp(1, least, THREE.MathUtils.smoothstep(d, near, far)))
+      }
+    }
+    return Object.assign(group, { cards, thin })
   }
   return { atlas, r, card, clump, stem, dirIn, build, material: mat, dispose() { atlas.dispose(); depth.dispose(); mat.dispose(); geo.dispose() } }
 }

@@ -11,7 +11,7 @@
 | `export_sky.mjs <scene>` | the runtime sky as a float map for the bake (`.cache/<scene>-sky.f32`) |
 | `pack_glb.mjs <file>` | meshopt compression in place |
 
-The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), `night` (stars, moon, aurora), `particles` (splashes, smoke and breath, snowfall), leaf `cards`, and animals (`creature`, `school`, `gulls`).
+The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), `night` (stars, moon, aurora), `particles` (splashes, smoke and breath, smoke trails, snowfall), leaf `cards`, and animals (`creature`, `school`, `gulls`).
 
 These scripts build the Blender-authored GLB assets used by the scenes in `app/composables/`.
 
@@ -28,10 +28,10 @@ These scripts build the Blender-authored GLB assets used by the scenes in `app/c
 
 | Script | Output |
 | --- | --- |
-| `build_lake_boathouse.py` | `public/models/lake/lake-boathouse.glb` — timber boathouse on stilts with deck, cabin, roof/cupola/weathervane, warm windows and lanterns |
-| `build_lake_gazebo.py` | `public/models/lake/lake-gazebo.glb` — octagonal shoreline gazebo with stone base, timber posts, benches, ribbed roof and lanterns |
-| `build_lake_canoe.py` | `public/models/lake/lake-canoe.glb` — lofted cedar canoe with gunwales, ribs, thwarts, yoke and stowed paddles |
-| `build_lake_launch.py` | `public/models/lake/lake-launch.glb` — classic steam launch with red hull, canopy cabin, smokestack, bowsprit and stern flag |
+| `build_landscape_world.py` | `public/models/landscape/landscape-world.glb` + `landscape-light.webp` — the whole lake shore: terrain, boathouse, pier with canoes, rose pavilion, creek with footbridge and waterfall, lookout hill, trees, far hills and peaks, with sky, lantern and bounce light baked by Cycles; the steam launch (`Launch`, `Flag`), `Vane` and `Swing` stay separate nodes |
+| `build_landscape_animals.py` | `public/models/landscape/landscape-animals.glb` — stag, doe, fawn, rabbit, squirrel, drake, duck, duckling, swan, heron |
+
+Built and packed exactly like the Ocean scene; export the sky first with `node scripts/blender/export_sky.mjs landscape`. Leaves, grass, flowers and reeds are not in the GLB: `scene.extras.anchors` (trees, roses) and `layout.sow` (undergrowth, a compact base64 list) tell `app/models/landscape/foliage.js` where to grow them.
 
 ## Ocean
 
@@ -91,7 +91,6 @@ It needs `scripts/blender/.cache/cyclades-sky.f32`, the runtime sky as a float m
 - The glTF exporter maps that to Three.js as X = width, Y = up, Z = forward (+Z).
 - Material names matter to the runtime: `BodyPaint` is cloned and recoloured per car, and wheels are looked up by `wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR`.
 - Emissive materials (`LightWhite`, `LightRed`, `NeonCyan`, `NeonPink`, `RoofSign`, `ThrusterGlow`, `GlassLit`) are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
-- Lake buildings front toward `-Y` in Blender (`+Z` in Three.js), and the launch/canoe bow points toward `-Y`. Lake emissive materials (`GlassWarm`, `Bulb`, `Lantern`) bloom via the landscape composer; smoke and wake sprites are added procedurally at runtime.
 - The caique and the animals face `-Y` in Blender (`+Z` in Three.js). The windmill's `Sails` node pivots on the hub and spins around its local Z axis; heads, ears and tails of the animals are bent in the vertex shader (`app/models/cyclades/animals.js`), so they need no separate nodes. `FurledCanvas` and `LanternGlow` on the caique are emissive and feed the bloom pass.
 
 ## Rebuilding
@@ -102,4 +101,4 @@ From the project root, run each script inside Blender (5.3+) through the Python 
 exec(open('/home/kyi/Projects/nuxt-3d-landscape/scripts/blender/build_coupe.py').read())
 ```
 
-Each builder clears the current scene, constructs its asset, joins the static parts into a single multi-material mesh and exports the GLB. The dev server serves the GLBs from `/models/city/...` and `/models/lake/...`.
+Each builder clears the current scene, constructs its asset, joins the static parts into a single multi-material mesh and exports the GLB. The dev server serves the GLBs from `/models/city/...`.
