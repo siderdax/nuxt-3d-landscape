@@ -10,6 +10,7 @@ The sun's (or moon's) direct light is left out: the runtime adds it with a shado
 """
 import json, os, struct, sys, time
 from mathutils import Matrix, Vector
+from mathutils.kdtree import KDTree
 HERE = os.path.dirname(os.path.abspath(__file__)) + '/'
 CACHE = HERE + '.cache/'
 argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
@@ -161,7 +162,7 @@ class Bake:
         s2.render.image_settings.file_format = 'OPEN_EXR'; s2.render.image_settings.color_depth = '32'; s2.render.filepath = CACHE + 'light_dn.exr'; s2.view_settings.view_transform = 'Raw'; bpy.ops.render.render(write_still=True, scene=s2.name)
         r = bpy.data.images.load(CACHE + 'light_dn.exr', check_existing=False); q = np.empty(lm * lm * 4, np.float32); r.pixels.foreach_get(q); bpy.data.scenes.remove(s2); bpy.data.images.remove(r); bpy.data.images.remove(src); return q.reshape(lm, lm, 4)[:, :, :3]
 
-    def run(self, lm=2048, samples=64, sizes=None, clamp=6):
+    def run(self, lm=2048, samples=64, sizes=None, clamp=6, vertex=None):
         if opt('--fast', 0): lm, samples, sizes = 1024, opt('--fast', 0), {k: 1024 for k in (sizes or {})}
         s, E = self.sc, self.E; groups = {}
         for ob, g in self.lit.values(): groups.setdefault(g, []).append(ob)
@@ -182,14 +183,39 @@ class Bake:
             except Exception as e: log('!! denoise failed, using the raw bake', repr(e)); den = raw
             x = np.clip(den / E, 0, 1); e8 = np.where(x <= .0031308, x * 12.92, 1.055 * np.power(np.maximum(x, 1e-9), 1 / 2.4) - .055); out = bpy.data.images.new('out' + g, n, n); out.pixels.foreach_set(np.concatenate([e8, np.ones((n, n, 1))], 2).astype(np.float32).ravel())
             out.filepath_raw = f'{self.out}{self.scene}-light{"-" + g if g else ""}.webp'; out.file_format = 'WEBP'; out.save(quality=93); log(f'light "{g}" p50 {np.percentile(den, 50):.3f} p99 {np.percentile(den, 99):.2f}', os.path.getsize(out.filepath_raw) // 1024, 'KB')
-        vac = {k: 0 for k in self.det}; bk.target = 'VERTEX_COLORS'
+        vac = {k: 0 for k in self.det}; bk.target = 'VERTEX_COLORS'; s.cycles.samples = vertex if vertex and not opt('--fast', 0) else samples   # vertices are not denoised
         for on, ps in passes:
             if self.sun_ob: self.sun_ob.hide_render = not on
             for k, ob in self.det.items():
                 bpy.ops.object.select_all(action='DESELECT'); ob.select_set(True); bpy.context.view_layer.objects.active = ob; bpy.ops.object.bake(type='DIFFUSE', pass_filter=ps)
                 a = ob.data.color_attributes['Light']; c = np.empty(len(a.data) * 4, np.float32); a.data.foreach_get('color', c); vac[k] = vac[k] + c.reshape(-1, 4)[:, :3]
             log('vertex light', ps)
-        self.export({k: self._lift(self.det[k], np.asarray(c, float)) for k, c in vac.items()})
+        lit = {k: self._uncover(self.det[k], np.asarray(c, float)) for k, c in vac.items()}; log('covered vertices filled'); self.export({k: self._lift(self.det[k], c) for k, c in lit.items()})
+
+    def _uncover(self, ob, c, coarse=.5, reach=.3):
+        """a wide panel darkens as a whole when one of its corners lies behind a beam or a sign: such
+        corners take the light of the nearest open ones that face the same way"""
+        me, sc, dg = ob.data, bpy.context.scene, bpy.context.evaluated_depsgraph_get(); nv = len(me.vertices); P = np.empty(nv * 3); me.vertices.foreach_get('co', P); P = P.reshape(-1, 3); M = np.array(ob.matrix_world); W = P @ M[:3, :3].T + M[:3, 3]
+        ed = np.empty(len(me.edges) * 2, int); me.edges.foreach_get('vertices', ed); ed = ed.reshape(-1, 2); L = np.linalg.norm(P[ed[:, 0]] - P[ed[:, 1]], axis=1); far = np.zeros(nv); np.maximum.at(far, ed[:, 0], L); np.maximum.at(far, ed[:, 1], L)
+        n = len(me.loops); vi = np.empty(n, int); me.loops.foreach_get('vertex_index', vi); N = np.empty(n * 3); me.corner_normals.foreach_get('vector', N); N = N.reshape(-1, 3) @ M[:3, :3].T; ax = np.abs(N).argmax(1); cls = ax * 2 + (N[np.arange(n), ax] > 0)
+        wide = np.flatnonzero(far[vi] > coarse)
+        if not len(wide): return c
+        key = np.stack([vi[wide], cls[wide]], 1); uq, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True); inv = inv.ravel(); k = np.arange(16) + .5; r_, th = np.sqrt(k / 16 * .92), k * 2.399963; H = np.stack([r_ * np.cos(th), r_ * np.sin(th), np.sqrt(1 - r_ * r_)], 1); hid = np.zeros(len(uq), bool)
+        for i, q in enumerate(wide[first]):
+            nn = N[q] / max(1e-9, np.linalg.norm(N[q])); t = np.cross(nn, (0, 0, 1) if abs(nn[2]) < .9 else (1, 0, 0)); t /= np.linalg.norm(t); D = H @ np.stack([t, np.cross(nn, t), nn]); o = Vector(W[vi[q]] + nn * .008); miss = 0
+            for d in D:
+                if not sc.ray_cast(dg, o, Vector(d), distance=reach)[0]: miss += 1
+                if miss > 2: break
+            hid[i] = miss <= 2
+        val = np.stack([np.bincount(inv, c[wide][:, j]) / np.bincount(inv) for j in range(3)], 1); out = val.copy()
+        for q in np.unique(uq[:, 1]):
+            op, cl = np.flatnonzero((uq[:, 1] == q) & ~hid), np.flatnonzero((uq[:, 1] == q) & hid)
+            if not len(op) or not len(cl): continue
+            tree = KDTree(len(op)); [tree.insert(W[uq[j, 0]], j) for j in op]; tree.balance()
+            for j in cl:
+                near = [(m, d) for _, m, d in tree.find_n(W[uq[j, 0]], 5) if d < 5]
+                if near: w = np.array([1 / (d + .05) ** 2 for _, d in near]); out[j] = np.maximum(val[j], (val[[m for m, _ in near]] * w[:, None]).sum(0) / w.sum())
+        c = c.copy(); fix = hid[inv]; c[wide[fix]] = out[inv][fix]; return c
 
     def _lift(self, ob, c):
         """vertices buried in a neighbour bake black: lift them to their surroundings; one value per vertex and normal"""

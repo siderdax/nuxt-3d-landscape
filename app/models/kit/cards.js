@@ -219,10 +219,11 @@ export function createCards({ name, cells, grid = 4, cell = 256, seed = 77, uTim
   const dirIn = (y0 = -1, y1 = 1) => { const a = r() * TAU, y = y0 + (y1 - y0) * r(), q = Math.sqrt(Math.max(0, 1 - y * y)); return new THREE.Vector3(Math.cos(a) * q, y, Math.sin(a) * q) }
 
   // leaves over the shell of an ellipsoid, darker toward the middle
+  // L: light, or a function of height that returns it
   function clump(c, rx, ry, n, size, kind, L, { sway = 0.012, tip = 1, y0 = -0.35, tint, inner = 0.45 } = {}) {
     for (let i = 0; i < n; i++) {
-      const d = dirIn(y0, 1), k = 0.45 + 0.6 * Math.sqrt(r())
-      card(new THREE.Vector3(c.x + d.x * rx * k, c.y + d.y * ry * k, c.z + d.z * rx * k), d.setY(d.y * 0.8 + 0.25).normalize(), size * (0.75 + r() * 0.5), kind, L.clone().multiplyScalar(inner + (1.07 - inner) * k), { tint, sway: sway * (0.4 + k), tip })
+      const d = dirIn(y0, 1), k = 0.45 + 0.6 * Math.sqrt(r()), d0 = d.y
+      card(new THREE.Vector3(c.x + d.x * rx * k, c.y + d.y * ry * k, c.z + d.z * rx * k), d.setY(d.y * 0.8 + 0.25).normalize(), size * (0.75 + r() * 0.5), kind, (typeof L === 'function' ? L(c.y + d0 * ry * k) : L.clone()).multiplyScalar(inner + (1.07 - inner) * k), { tint, sway: sway * (0.4 + k), tip })
     }
   }
 

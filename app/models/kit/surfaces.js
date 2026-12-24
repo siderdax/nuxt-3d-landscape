@@ -119,9 +119,10 @@ export function createNoiseTexture() {
 // per-vertex _LIGHT attribute), the environment map only contributes reflections, and those are
 // occluded by how much baked light reaches the surface.
 const f3 = (v) => v.toFixed(3)
+// varyings can overshoot along the edge of a triangle seen side-on, hence the clamps
 const LIGHT_CHUNK = (vertexLit, scale, glossy, from, gain) => /* glsl */ `
 #if defined( RE_IndirectDiffuse )
-  vec3 bakedLight = ${vertexLit ? `vBaked * vBaked * ${f3(scale * gain)}` : `texture2D( lightMap, vLightMapUv ).rgb * ${f3(scale * gain)}`};
+  vec3 bakedLight = ${vertexLit ? `pow2( clamp( vBaked, 0.0, 1.0 ) ) * ${f3(scale * gain)}` : `texture2D( lightMap, vLightMapUv ).rgb * ${f3(scale * gain)}`};
   vec3 skyV = normalize( ( viewMatrix * vec4( ${from.map(f3).join(', ')}, 0.0 ) ).xyz );
   float relief = 1.0 + 0.95 * ( dot( normal, skyV ) - dot( nonPerturbedNormal, skyV ) );
   irradiance += bakedLight * clamp( relief, 0.35, 1.7 ) * PI;
@@ -156,7 +157,7 @@ export function litMaterial(mat, { name, vertexLit = false, baked = true, scale 
     }
     s.fragmentShader = s.fragmentShader
       .replace('#include <common>', `#include <common>\nvarying vec3 vWp;\n${noise ? WORLD_NOISE : ''}\n${vertexLit && baked ? 'varying vec3 vBaked;' : ''}\n${mirror ? 'uniform sampler2D tMirror; uniform mat4 uMirrorM;' : ''}\n${head}`)
-      .replace('#include <color_fragment>', `#include <color_fragment>\n${weather}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>\ndiffuseColor.rgb = clamp(diffuseColor.rgb, 0.0, 4.0);\n${weather}`)
     if (packed) {
       s.fragmentShader = s.fragmentShader.replace('#include <roughnessmap_fragment>', `
         float roughnessFactor = roughness;

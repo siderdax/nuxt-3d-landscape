@@ -7,12 +7,12 @@
 | `kit_mesh.py` | mesh primitives (boxes, lathes, tubes, sheets) in Three.js coordinates, colour and noise helpers |
 | `kit_bake.py` | `Bake`: collects surfaces, props, moving parts and lamps, lights them with Cycles, writes the GLB and the lightmaps |
 | `kit_props.py` | props for any scene: boulders, timber, lashings, barrels, crates, lanterns, string lights, campfire, thatched roofs, umbrellas, boats, sign boards, the floor-height map |
-| `kit_hard.py` | hard-surface builders: sweeps, turned rings, lofted hulls, plates |
+| `kit_hard.py` | hard-surface builders: sweeps, turned rings, lofted hulls, plates, boxes without their hidden sides |
 | `kit_sdf.py` | `Body`: animals as signed distance fields, polygonised, coloured and given eyes |
 | `export_sky.mjs <scene>` | the runtime sky as a float map for the bake (`.cache/<scene>-sky.f32`) |
 | `pack_glb.mjs <file>` | meshopt compression in place |
 
-The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), `night` (stars, moon, aurora), `particles` (splashes, smoke and breath, smoke trails, snowfall), leaf `cards` and `plants`, and animals (`creature`, `school`, `gulls`, `fliers`), and `clock` faces that show the real time.
+The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), `night` (stars, moon, aurora), `particles` (splashes, smoke and breath, smoke trails, snowfall, rain, fountain jets), leaf `cards` and `plants`, and animals (`creature`, `school`, `gulls`, `fliers`), and `clock` faces that show the real time.
 
 These scripts build the Blender-authored GLB assets used by the scenes in `app/composables/`.
 
@@ -20,10 +20,10 @@ These scripts build the Blender-authored GLB assets used by the scenes in `app/c
 
 | Script | Output |
 | --- | --- |
-| `build_coupe.py` | `public/models/city/coupe.glb` — futuristic 4-wheel coupe, separate `wheel_*` objects |
-| `build_taxi.py` | `public/models/city/taxi.glb` — tall taxi/van with roof sign |
-| `build_monorail.py` | `public/models/city/monorail.glb` — single double-ended monorail car |
-| `build_airship.py` | `public/models/city/airship.glb` — sky barge with fins, gondola, engine pods |
+| `build_city_world.py` | `public/models/city/city-world.glb` + `city-light.webp` (streets, square, shop floors) + `city-light-u.webp` (platform, roof terrace, sky deck) + `city-env.webp` (panorama of the square for reflections) — a rainy neon district at night: square with a fountain and a moon-shaped lamp, shopping avenue with walk-in shops, lantern alley with a ramen counter and a street-food tent, cinema roof with a cat bar, monorail station and loop, a tower with a sky deck, and the skyline; the cars, the train, their wheels and the airship are separate nodes |
+| `build_city_people.py` | `public/models/city/city-people.glb` — three walkers with a hand raised for an umbrella and a seated diner, each one seamless mesh; clothes are magenta so that the runtime can recolour them |
+
+Built and packed exactly like the Ocean scene; export the sky first with `node scripts/blender/export_sky.mjs city`. There is no sun: every light is a lamp in the bake, and the wet streets mirror the scene at run time. Signs, posters and the arcade screens are painted by `app/models/city/signs.js`; neon, rain, traffic and planting by the other files there; the cats come from the Cyclades scene.
 
 ## Landscape
 
@@ -92,22 +92,21 @@ It needs `scripts/blender/.cache/cyclades-sky.f32`, the runtime sky as a float m
 - Material names pick the runtime material in `app/models/cyclades/surfaces.js`. `Plaster`, `Paving`, `Rock` and `Sand` use the lightmap (`TEXCOORD_1`), everything else the `_LIGHT` vertex attribute (square root of light / `lightScale`).
 - `scene.extras.anchors` lists where the runtime plants pots, vines and laundry. New furniture on a walkable floor also needs an entry in `BLOCK_RECTS` / `BLOCK_CIRCLES`.
 
-`city_common.py` holds the shared modelling helpers (materials, superellipse lofting, bevelled primitives, prism extrusions, wheel builder and GLB export).
+`city_common.py` holds the modelling helpers of the caique (materials, superellipse lofting, bevelled primitives, prism extrusions and GLB export).
 
 ## Conventions
 
 - Blender units are metres, Z-up. X = width, -Y = vehicle nose, Z = up.
 - The glTF exporter maps that to Three.js as X = width, Y = up, Z = forward (+Z).
-- Material names matter to the runtime: `BodyPaint` is cloned and recoloured per car, and wheels are looked up by `wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR`.
-- Emissive materials (`LightWhite`, `LightRed`, `NeonCyan`, `NeonPink`, `RoofSign`, `ThrusterGlow`, `GlassLit`) are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
+- Emissive materials are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
 - The caique and the animals face `-Y` in Blender (`+Z` in Three.js). The windmill's `Sails` node pivots on the hub and spins around its local Z axis; heads, ears and tails of the animals are bent in the vertex shader (`app/models/cyclades/animals.js`), so they need no separate nodes. `FurledCanvas` and `LanternGlow` on the caique are emissive and feed the bloom pass.
 
 ## Rebuilding
 
-From the project root, run each script inside Blender (5.3+) through the Python console or the Blender MCP bridge:
+Every script runs headless from the project root, for example:
 
-```python
-exec(open('/home/kyi/Projects/nuxt-3d-landscape/scripts/blender/build_coupe.py').read())
+```bash
+blender -b --factory-startup -P scripts/blender/build_cyclades_caique.py
 ```
 
-Each builder clears the current scene, constructs its asset, joins the static parts into a single multi-material mesh and exports the GLB. The dev server serves the GLBs from `/models/city/...`.
+Each builder clears the current scene, constructs its asset and exports the GLB to `public/models/<scene>/`, where the dev server picks it up.

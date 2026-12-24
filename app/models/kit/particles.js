@@ -112,7 +112,7 @@ export function createSnowfall(uTime, { count = 900, color = [0.30, 0.38, 0.47],
 }
 
 // rain around the viewer as thin streaks; roofs: boxes [x1, x2, y1, y2, z1, z2] that keep it out
-export function createRain(uTime, { count = 1500, color = [0.34, 0.33, 0.42], box = [20, 12, 20], fall = 8.5, wind = [0.9, 0.35], length = 0.34, width = 0.0032, roofs = [] } = {}) {
+export function createRain(uTime, { count = 5000, color = [0.15, 0.15, 0.19], box = [22, 12, 22], fall = 9, wind = [0.7, 0.3], length = 0.42, width = 0.0016, roofs = [] } = {}) {
   const seed = new Float32Array(count * 4), n = Math.max(1, roofs.length), lo = [], hi = []
   for (let i = 0; i < count * 4; i++) seed[i] = Math.random()
   for (let i = 0; i < n; i++) { const r = roofs[i] || [0, 0, 0, 0, 0, 0]; lo.push(new THREE.Vector3(r[0], r[2], r[4])); hi.push(new THREE.Vector3(r[1], r[3], r[5])) }
@@ -126,10 +126,10 @@ export function createRain(uTime, { count = 1500, color = [0.34, 0.33, 0.42], bo
     vertexShader: /* glsl */ `attribute vec4 aSeed; uniform float uTime; uniform vec3 uLo[${n}], uHi[${n}]; varying float vA; varying vec2 vQ;
       void main() { vec3 box = vec3(${v3(box)}), v = vec3(${wind[0].toFixed(3)}, -${fall.toFixed(3)}, ${wind[1].toFixed(3)}) * (0.8 + aSeed.w * 0.45), c = cameraPosition + vec3(0.0, 1.5, 0.0);
         vec3 p = c + (fract(aSeed.xyz + (v * uTime - c) / box) - 0.5) * box, dir = normalize(v), toEye = cameraPosition - p; float d = length(toEye); vec3 side = normalize(cross(dir, toEye) + 1e-5);
-        vA = smoothstep(0.7, 2.2, d) * smoothstep(${(box[0] / 2).toFixed(1)}, ${(box[0] / 3.4).toFixed(1)}, d) * step(0.02, p.y);
+        vA = smoothstep(0.9, 3.0, d) * smoothstep(${(box[0] / 2).toFixed(1)}, ${(box[0] / 3.4).toFixed(1)}, d) * step(0.02, p.y);
         for (int i = 0; i < ${n}; i++) { vec3 a = step(uLo[i], p) * step(p, uHi[i]); vA *= 1.0 - a.x * a.y * a.z; }
-        vQ = position.xy; p += side * position.x * max(${width.toFixed(4)}, d * 0.0009) - dir * position.y * ${length.toFixed(3)} * (0.6 + aSeed.w * 0.7); gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0); if (vA <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`,
-    fragmentShader: `varying float vA; varying vec2 vQ; void main() { gl_FragColor = vec4(${v3(color)} * vA * (1.0 - abs(vQ.x)) * vQ.y * (1.0 - vQ.y) * 4.0 * 0.55, 1.0); }`
+        vQ = position.xy; p += side * position.x * max(${width.toFixed(4)}, d * 0.0007) - dir * position.y * ${length.toFixed(3)} * (0.6 + aSeed.w * 0.7); gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0); if (vA <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`,
+    fragmentShader: `varying float vA; varying vec2 vQ; void main() { gl_FragColor = vec4(vec3(${v3(color)}) * vA * max(1.0 - abs(vQ.x), 0.0) * max(vQ.y * (1.0 - vQ.y), 0.0) * 4.0, 1.0); }`
   }))
   mesh.frustumCulled = false
   mesh.renderOrder = 10

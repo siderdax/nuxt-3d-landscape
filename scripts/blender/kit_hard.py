@@ -78,3 +78,11 @@ def slab(B_, F, poly, y0, y1, tint, top=.8):
 def plate(B_, F, p, u, v, tint, step=1.5):
     p, u, v = (np.array(q, float) for q in (p, u, v)); nu, nv = max(1, int(np.linalg.norm(u) / step)), max(1, int(np.linalg.norm(v) / step)); V = [p + u * i / nu + v * j / nv for j in range(nv + 1) for i in range(nu + 1)]; a, b = np.linalg.norm(u), np.linalg.norm(v)
     B_.add(F(np.array(V)), [[j * (nu + 1) + i, j * (nu + 1) + i + 1, (j + 1) * (nu + 1) + i + 1, (j + 1) * (nu + 1) + i] for j in range(nv) for i in range(nu)], [[(a * (i + q) / nu, b * (j + r) / nv) for q, r in ((0, 0), (1, 0), (1, 1), (0, 1))] for j in range(nv) for i in range(nu)], tint)
+def facets(B_, F, c, s, tint, faces='lrduf'):
+    """box without the sides nobody can see: l r (x), d u (y), b f (z)"""
+    c, h = np.array(c, float), np.array(s, float) / 2; V, Fc, U = [], [], []
+    for k in faces:
+        ax, sg = {'l': (0, -1), 'r': (0, 1), 'd': (1, -1), 'u': (1, 1), 'b': (2, -1), 'f': (2, 1)}[k]; a, b = (ax + 1) % 3, (ax + 2) % 3; Fc.append(list(range(len(V), len(V) + 4))); q = []
+        for m, n in ((-1, -1), (1, -1), (1, 1), (-1, 1))[::sg]: v = np.zeros(3); v[ax], v[a], v[b] = sg * h[ax], m * h[a], n * h[b]; V.append(v + c); q.append((m * h[a], n * h[b]) if h[b] >= h[a] else (n * h[b], m * h[a]))
+        U.append(q)
+    B_.add(F(np.array(V)), Fc, U, tint)
