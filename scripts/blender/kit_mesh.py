@@ -1,7 +1,7 @@
-"""Mesh-building helpers for the Cyclades village (numpy buffers, no per-part operators).
+"""Mesh-building helpers shared by the scene builds (numpy buffers, no per-part operators).
 
 Everything is authored in Three.js space (x right, y up, z toward the viewer) and converted
-to Blender space (x, -z, y) when the mesh is created, so numbers match useCycladesScene.js.
+to Blender space (x, -z, y) when the mesh is created, so numbers match the scene code.
 """
 import bpy, bmesh, math, random
 import numpy as np

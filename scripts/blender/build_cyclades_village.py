@@ -6,11 +6,11 @@ Outputs  public/models/cyclades/cyclades-village.glb        geometry (quantised,
          public/models/cyclades/cyclades-village-light.webp lightmap for walls, paving, rock and sand
 Small joinery and props carry their baked light per vertex (_LIGHT). The runtime adds only the
 direct sun, so what is baked is: sky light + lanterns + every bounce, including the sun's.
-Run export_cyclades_sky.mjs first when the sky changes (writes .cache/sky.f32).
+Run export_sky.mjs cyclades first when the sky changes (writes .cache/cyclades-sky.f32).
 """
 import os, sys, json, struct, time
 HERE = '/home/kyi/Projects/nuxt-3d-landscape/scripts/blender/'
-exec(open(HERE + 'cyclades_common.py').read())
+exec(open(HERE + 'kit_mesh.py').read())
 OUT = '/home/kyi/Projects/nuxt-3d-landscape/public/models/cyclades/'
 argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
 def opt(name, d): return type(d)(argv[argv.index(name) + 1]) if name in argv else d

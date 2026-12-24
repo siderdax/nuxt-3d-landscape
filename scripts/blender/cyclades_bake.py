@@ -128,7 +128,7 @@ for l in list(MAT['Glass'].node_tree.links):
 b.inputs['Base Color'].default_value = (.03, .04, .05, 1)
 
 # ---------- light ----------
-sky = np.fromfile(CACHE + 'sky.f32', np.float32); im = bpy.data.images.new('sky', 512, 256, float_buffer=True); im.colorspace_settings.name = 'Linear Rec.709'; im.pixels.foreach_set(sky); im.update()
+sky = np.fromfile(CACHE + 'cyclades-sky.f32', np.float32); im = bpy.data.images.new('sky', 512, 256, float_buffer=True); im.colorspace_settings.name = 'Linear Rec.709'; im.pixels.foreach_set(sky); im.update()
 w = bpy.data.worlds.new('w'); sc.world = w; w.use_nodes = True; nt = w.node_tree
 tx = nt.nodes.new('ShaderNodeTexEnvironment'); tx.image = im; nt.links.new(tx.outputs[0], nt.nodes['Background'].inputs[0])
 sd = bpy.data.lights.new('sun', 'SUN'); sd.energy = 5.0; sd.color = (1, .62, .31); sd.angle = .012; so = bpy.data.objects.new('sun', sd); sc.collection.objects.link(so)

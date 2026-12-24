@@ -1,8 +1,7 @@
 import * as THREE from 'three'
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { SKY_BASE_GLSL } from './sky'
 
-// Far islands, campfire, drifting dust and petals, smoke, and the final colour grade.
+// Far islands, campfire, drifting dust and petals and smoke.
 
 function hash(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s) }
 function noise(x, y) {
@@ -156,23 +155,6 @@ export function createDrift(uTime, sunDir) {
   points.frustumCulled = false
   points.renderOrder = 10
   return { points, setHeight(h) { m.uniforms.uH.value = h } }
-}
-
-// tone mapping + grade + vignette + dither in the one pass that already touches every pixel
-export function createGradePass() {
-  const pass = new OutputPass()
-  pass.material.fragmentShader = pass.material.fragmentShader
-    .replace('// color space', /* glsl */ `
-      vec3 col = gl_FragColor.rgb; float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      col = mix(vec3(lum), col, 1.22);                                              // AgX is shy, golden hour is not
-      col = mix(col * vec3(0.95, 0.99, 1.08), col * vec3(1.02, 1.0, 0.975), smoothstep(0.05, 0.75, lum));
-      col = mix(col, col * col * (3.0 - 2.0 * col), 0.30);
-      vec2 q = vUv - 0.5; col *= 1.0 - dot(q, q) * 0.42;
-      gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0); // opaque: the page must never show through`)
-    .replace(/}\s*$/, `
-      float dn = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-      gl_FragColor.rgb += (dn - 0.5) / 255.0; }`)
-  return pass
 }
 
 // ---------- painted signs and cloth ----------

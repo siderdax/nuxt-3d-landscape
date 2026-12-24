@@ -1,4 +1,16 @@
-# Blender hero assets
+# Blender assets
+
+## Shared kit
+
+| File | What it does |
+| --- | --- |
+| `kit_mesh.py` | mesh primitives (boxes, lathes, tubes, sheets) in Three.js coordinates, colour and noise helpers |
+| `kit_bake.py` | `Bake`: collects surfaces, props, moving parts and lamps, lights them with Cycles, writes the GLB and the lightmaps |
+| `kit_sdf.py` | `Body`: animals as signed distance fields, polygonised, coloured and given eyes |
+| `export_sky.mjs <scene>` | the runtime sky as a float map for the bake (`.cache/<scene>-sky.f32`) |
+| `pack_glb.mjs <file>` | meshopt compression in place |
+
+The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `probe`), `sky`, `water`, `mirror`, leaf `cards` and `creature`.
 
 These scripts build the Blender-authored GLB assets used by the scenes in `app/composables/`.
 
@@ -38,7 +50,7 @@ These scripts build the Blender-authored GLB assets used by the scenes in `app/c
 | `build_cyclades_animals.py` | `public/models/cyclades/cyclades-animals.glb` — pack donkey and three cats (`Donkey`, `CatSit`, `CatLoaf`, `CatWalk`), each one seamless mesh polygonised from a signed distance field |
 | `build_cyclades_caique.py` | `public/models/cyclades/cyclades-caique.glb` — traditional Greek kaiki fishing boat with blue hull, cream/coral strakes, wheelhouse, mast/boom, furled sail, lanterns and fishing gear |
 
-The village build is split in three files: `cyclades_common.py` (mesh primitives, in Three.js coordinates), `build_cyclades_village.py` (layout and modelling) and `cyclades_bake.py` (booleans, lightmap UVs, baking and the quantised GLB writer). It runs headless:
+The village build is split in three files: `kit_mesh.py` (mesh primitives, in Three.js coordinates), `build_cyclades_village.py` (layout and modelling) and `cyclades_bake.py` (booleans, lightmap UVs, baking and the quantised GLB writer). It runs headless:
 
 ```bash
 B="blender -b --factory-startup -P scripts/blender/build_cyclades_village.py --"
@@ -47,7 +59,7 @@ $B --samples 72 --lm 3072                               # full bake and export, 
 node scripts/blender/pack_glb.mjs public/models/cyclades/cyclades-village.glb   # meshopt, about 60% smaller
 ```
 
-It needs `scripts/blender/.cache/sky.f32`, the runtime sky as a float map; `export_cyclades_sky.mjs` writes it. `pack_glb.mjs` also applies to `cyclades-animals.glb`; the scene's loader has the meshopt decoder. Things the two sides must agree on:
+It needs `scripts/blender/.cache/cyclades-sky.f32`, the runtime sky as a float map; `node scripts/blender/export_sky.mjs cyclades` writes it. `pack_glb.mjs` also applies to `cyclades-animals.glb`; the scene's loader has the meshopt decoder. Things the two sides must agree on:
 
 - `beach_h()` in the village script and `beachHeight()` in `app/models/cyclades/water.js` are the same function.
 - The sun's direction, colour and strength (5.0) match `SUN_DIR` in `sky.js` and `addSun()` in `useCycladesScene.js`. The sun's direct light is not baked; the shadow map adds it.

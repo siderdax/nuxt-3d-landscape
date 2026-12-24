@@ -128,7 +128,7 @@ export function bakeSky(renderer, size = 1024) {
   return { background: cube.texture, environment: env.texture, dispose() { cube.dispose(); env.dispose() } }
 }
 
-// Equirect float export, used only by scripts/blender/export_cyclades_sky.mjs.
+// Equirect float export, used only by scripts/blender/export_sky.mjs.
 export function readSkyEquirect(renderer, w = 512, h = 256) {
   const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.FloatType })
   const mat = new THREE.ShaderMaterial({
