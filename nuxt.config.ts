@@ -7,4 +7,10 @@ export default defineNuxtConfig({
   devServer: {
     host: '0.0.0.0',
   },
+  vite: {
+    server: {
+      // names other than localhost this dev server may be opened by: DEV_HOSTS=name1,name2 in .env
+      allowedHosts: process.env.DEV_HOSTS?.split(',') ?? [],
+    },
+  },
 })
