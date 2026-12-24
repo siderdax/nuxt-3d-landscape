@@ -140,7 +140,11 @@ export function createWalker({ spots, first, groundY, allowed, circles = [], rec
 
   return {
     ctrl, circles, rects, spotKey, spotFade, spotOn, attach, update, walkable,
-    reveal() { ready = true; if (!timers.length) spotFade.value = false },
+    reveal() { // floors may only be known now that the scene has loaded
+      ready = true
+      if (!ctrl.fly) ctrl.pos.y = groundY(ctrl.pos.x, ctrl.pos.z)
+      if (!timers.length) spotFade.value = false
+    },
     // jump anywhere; with y the camera hovers (debugging and screenshots)
     place(x, z, yaw = 0, pitch = 0, y) {
       ctrl.keys.clear()

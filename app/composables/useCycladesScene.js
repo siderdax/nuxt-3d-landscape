@@ -1,13 +1,14 @@
 import * as THREE from 'three'
-import { createGull, createGullMaterials, createPerchedGull, updateGull, updatePerchedGull } from '../models/gull'
 import { useWalkScene } from '../models/kit/useWalkScene'
+import { createGulls } from '../models/kit/gulls'
 import { createLightProbe } from '../models/kit/probe'
-import { SUN_DIR, bakeSky } from '../models/cyclades/sky'
+import { SKY_BASE_GLSL, SUN_DIR, bakeSky } from '../models/cyclades/sky'
 import { bakeVillageSurfaces, createVillageMaterials } from '../models/cyclades/surfaces'
 import { beachHeight, createSea } from '../models/cyclades/water'
 import { createFoliage, createLaundry } from '../models/cyclades/foliage'
 import { createAnimals } from '../models/cyclades/animals'
-import { createCampfire, createDrift, createIslands, paintSigns } from '../models/cyclades/atmosphere'
+import { createCampfire, createDrift, createIslands } from '../models/kit/atmosphere'
+import { ISLANDS, paintSigns } from '../models/cyclades/atmosphere'
 
 // First-person walk through a Cycladic village at golden hour.
 //
@@ -76,6 +77,15 @@ const ANIMALS = [
   { name: 'CatWalk', x: -9.6, y: 0, z: -14.6, ry: 2.7, r: 0.14, scale: 0.94 }
 ]
 
+const GULLS = [
+  { cx: 0, cy: 13, cz: -14, r: 11, speed: 0.32, phase: 0 },
+  { cx: 26, cy: 10, cz: -38, r: 16, speed: 0.24, phase: 2.2 },
+  { cx: -4, cy: 12, cz: 16, r: 9, speed: 0.36, phase: 4.1 },
+  { cx: -12, cy: 2.5, cz: -40, r: 10, speed: 0.34, phase: 5.4 },
+  { cx: 24, cy: 14, cz: -18, r: 13, speed: 0.29, phase: 3.3 },
+  { cx: -8, cy: 6.5, cz: -46, r: 12, speed: 0.31, phase: 1.8 }
+]
+
 const SPOTS = {
   street: { x: 0, z: 28, yaw: 0, pitch: 0.03 },
   plaza: { x: -0.6, z: 0.4, yaw: 52, pitch: 0.2 },
@@ -111,11 +121,11 @@ async function build(stage, walk) {
   scene.environment = stage.sky.environment
   owned.push(stage.sky)
   addSun(stage)
-  scene.add(createIslands({ seaY: SEA_Y, sunDir: SUN_DIR }))
+  scene.add(createIslands({ list: ISLANDS, y: SEA_Y, sky: { sunDir: SUN_DIR, glsl: SKY_BASE_GLSL } }))
   const drift = createDrift(uTime, SUN_DIR)
   scene.add(drift.points)
   sized.push(drift)
-  life.push(createGulls(stage))
+  life.push(createGulls(stage, GULLS, [[13.3, 0.86, -6.4, Math.PI * 0.62]]))
   await loadVillage(stage, walk)
 }
 
@@ -218,40 +228,4 @@ async function loadCaique(stage) {
     boat.position.y = base.y + Math.sin(t * 0.9) * 0.06
     boat.rotation.set(Math.sin(t * 0.75) * 0.025, yaw + Math.sin(t * 0.28) * 0.04, Math.sin(t * 0.85 + 0.9) * 0.04)
   })
-}
-
-// ---------- gulls (shared model) ----------
-function createGulls({ scene, owned }) {
-  const materials = createGullMaterials()
-  owned.push(materials.wingTex, materials.tailTex)
-  const flock = [
-    { cx: 0, cy: 13, cz: -14, r: 11, speed: 0.32, phase: 0 },
-    { cx: 26, cy: 10, cz: -38, r: 16, speed: 0.24, phase: 2.2 },
-    { cx: -4, cy: 12, cz: 16, r: 9, speed: 0.36, phase: 4.1 },
-    { cx: -12, cy: 2.5, cz: -40, r: 10, speed: 0.34, phase: 5.4 },
-    { cx: 24, cy: 14, cz: -18, r: 13, speed: 0.29, phase: 3.3 },
-    { cx: -8, cy: 6.5, cz: -46, r: 12, speed: 0.31, phase: 1.8 }
-  ].map((cfg) => {
-    const gull = createGull(materials)
-    gull.group.scale.setScalar(0.82)
-    gull.group.traverse((o) => o.layers.set(1))
-    scene.add(gull.group)
-    return { ...gull, cfg }
-  })
-  const perched = createPerchedGull(materials)
-  perched.group.scale.setScalar(0.82)
-  perched.group.position.set(13.3, 0.86 + 0.215 * 0.82, -6.4)
-  perched.group.rotation.y = Math.PI * 0.62
-  perched.group.traverse((o) => { o.layers.set(1); o.castShadow = o.isMesh })
-  scene.add(perched.group)
-  return (t) => {
-    for (const b of flock) {
-      const { group, cfg } = b, a = t * cfg.speed + cfg.phase
-      group.position.set(cfg.cx + Math.cos(a) * cfg.r, cfg.cy + Math.sin(t * 0.7 + cfg.phase) * 0.9, cfg.cz + Math.sin(a) * cfg.r)
-      group.rotation.y = Math.atan2(-Math.cos(a), -Math.sin(a)) // model faces +x, heading is the circle tangent
-      group.rotation.z = -0.32
-      updateGull(b, t, 'auto', cfg.phase)
-    }
-    updatePerchedGull(perched, t)
-  }
 }

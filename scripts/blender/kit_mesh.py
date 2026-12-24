@@ -55,6 +55,7 @@ class Buf:
 
     def add(self, v, f, uv, tint):
         v = np.asarray(v, float)
+        if len(tint) != 3 or isinstance(tint, str): raise ValueError(f'{self.name}: tint must be a linear rgb triple, got {tint!r}')
         self.v.append(v)
         for face, fu in zip(f, uv):
             if Frame.mirrored: face, fu = face[::-1], fu[::-1]

@@ -26,9 +26,20 @@ def merge(parts):
     return np.concatenate(V), F_
 
 
+def spaced(a, b, fine, coarse, lo, hi):
+    """grid lines from a to b: `fine` apart between lo and hi, growing to `coarse` outside"""
+    out = [lo]; 
+    while out[-1] < hi - 1e-6: out.append(min(hi, out[-1] + fine))
+    for s, end in ((1, b), (-1, a)):
+        p, d = (out[-1] if s > 0 else out[0]), fine
+        while (end - p) * s > 1e-6: d = min(coarse, d * 1.12); p = p + s * d if (end - p) * s > d * 1.4 else end; out.append(p) if s > 0 else out.insert(0, p)
+    return np.array(out)
+
+
 def grid(fn, x0, x1, z0, z1, nx, nz, keep=None):
-    """heightfield fn(x, z arrays) -> y; keep(x, z arrays) drops the faces nobody can see"""
-    X, Z = np.meshgrid(np.linspace(x0, x1, nx + 1), np.linspace(z0, z1, nz + 1)); X, Z = X.ravel(), Z.ravel(); Y = fn(X, Z); V = np.stack([X, Y, Z], 1)
+    """heightfield fn(x, z arrays) -> y; keep(x, z arrays) drops the faces nobody can see. nx, nz: cell counts, or the grid lines themselves"""
+    xs, zs = (np.linspace(x0, x1, nx + 1) if np.isscalar(nx) else nx), (np.linspace(z0, z1, nz + 1) if np.isscalar(nz) else nz); nx, nz = len(xs) - 1, len(zs) - 1
+    X, Z = np.meshgrid(xs, zs); X, Z = X.ravel(), Z.ravel(); Y = fn(X, Z); V = np.stack([X, Y, Z], 1)
     i = (np.arange(nz)[:, None] * (nx + 1) + np.arange(nx)[None]).ravel(); F_ = np.stack([i, i + nx + 1, i + nx + 2, i + 1], 1)
     if keep is not None: c = V[F_].mean(1); F_ = F_[keep(c[:, 0], c[:, 2])]
     used, inv = np.unique(F_, return_inverse=True); return V[used], inv.reshape(-1, 4).tolist()
@@ -67,11 +78,13 @@ class Bake:
             w = ob.modifiers.new('wn', 'WEIGHTED_NORMAL'); w.keep_sharp = True; w.weight = 80
             e = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()); n = bpy.data.meshes.new_from_object(e, preserve_all_data_layers=True, depsgraph=bpy.context.evaluated_depsgraph_get()); ob.modifiers.clear(); ob.data = n
 
-    def surface(self, name, v, f, tint='#ffffff', group='', uv='box', texel=1.0, angle=40, weighted=True, bounce=.9, warp=False):
-        """lightmapped surface. uv: 'box' = metric box projection, 'top' = seen from above (heightfields), or a list of uvs per corner.
+    def surface(self, name, v, f, tint='#ffffff', group='', uv='box', texel=1.0, angle=40, weighted=True, bounce=.9, warp=False, mask=None, vertex=False):
+        """lightmapped surface, or lit per vertex (vertex=True: best for dense, lumpy things such as rocks). mask: rgb per vertex, exported as COLOR_0 in place of the tint (layer weights for the runtime). uv: 'box' = metric box projection, 'top' = seen from above (heightfields), or a list of uvs per corner.
         tint: one colour or one linear rgb per face corner. texel scales its share of the lightmap."""
         n = sum(map(len, f)); col = np.tile(srgb(tint), (n, 1)) if isinstance(tint, str) else np.asarray(tint, float)
-        ob = make_object(name, v, f, uv if not isinstance(uv, str) else np.zeros((n, 2)), col, self.material(name, bounce=bounce), warp); self._finish(ob, angle, weighted); me = ob.data
+        ob = make_object(name, v, f, uv if not isinstance(uv, str) else np.zeros((n, 2)), col, self.material(name, bounce=bounce), warp)
+        if mask is not None: a = ob.data.color_attributes.new('Mask', 'FLOAT_COLOR', 'CORNER'); m = np.ones((n, 4)); m[:, :3] = np.asarray(mask, float)[np.concatenate(f)]; a.data.foreach_set('color', m.ravel())
+        self._finish(ob, angle, weighted); me = ob.data
         if isinstance(uv, str):
             co = np.empty(len(me.vertices) * 3); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3); vi = np.empty(len(me.loops), int); me.loops.foreach_get('vertex_index', vi); P = co[vi]
             if uv == 'top': out = np.stack([P[:, 0], -P[:, 1]], 1)
@@ -79,7 +92,9 @@ class Bake:
                 N = np.empty(len(me.polygons) * 3); me.polygons.foreach_get('normal', N); N = np.abs(N.reshape(-1, 3)); tot = np.empty(len(me.polygons), int); me.polygons.foreach_get('loop_total', tot); k = np.repeat(N.argmax(1), tot)
                 out = np.where((k == 0)[:, None], P[:, [1, 2]], np.where((k == 1)[:, None], P[:, [0, 2]], np.stack([P[:, 0], -P[:, 1]], 1)))
             me.uv_layers['UVMap'].data.foreach_set('uv', out.ravel())
-        me.uv_layers.new(name='Light'); ob['texel'] = texel; ob['top'] = uv == 'top'; self.lit[name] = (ob, group); return ob
+        
+        if vertex: self.det[name] = ob; return ob
+        me.uv_layers.new(name='Light'); ob['texel'] = texel; ob['top'] = isinstance(uv, str) and uv == 'top'; self.lit[name] = (ob, group); return ob
 
     def detail(self, name, b, warp=False, angle=42, weighted=True):
         """vertex-lit mesh from a kit_mesh Buf"""
@@ -109,12 +124,12 @@ class Bake:
 
     # ---------- quick look ----------
     def render(self, views, exposure=0.0, fov=72, eye=1.66):
-        """views: name -> (x, y of the ground, z, yaw, pitch); same angles as the runtime"""
+        """views: name -> (x, y of the ground, z, yaw in degrees, pitch in radians), as in the runtime"""
         s = self.sc; cam = bpy.data.cameras.new('c'); co = bpy.data.objects.new('c', cam); s.collection.objects.link(co); s.camera = co; cam.sensor_fit = 'VERTICAL'; cam.angle = math.radians(fov); cam.clip_end = 5000
         w = opt('--w', 640); s.render.resolution_x, s.render.resolution_y = w, w * 9 // 16; s.cycles.samples = opt('--spp', 24); s.cycles.use_denoising = True; s.view_settings.view_transform = 'AgX'; s.view_settings.exposure = exposure; s.render.image_settings.file_format = 'JPEG'; only = opt('--views', 'all')
         for n, (x, y, z, yaw, pitch) in views.items():
             if only != 'all' and n not in only.split(','): continue
-            a, p = math.radians(yaw), math.radians(pitch); d = Vector((-math.sin(a) * math.cos(p), math.cos(a) * math.cos(p), math.sin(p)))
+            a, p = math.radians(yaw), pitch; d = Vector((-math.sin(a) * math.cos(p), math.cos(a) * math.cos(p), math.sin(p)))
             co.location = (x, -z, y + eye); co.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler(); s.render.filepath = opt('--out', '/tmp/') + n + '.jpg'; bpy.ops.render.render(write_still=True)
         log('rendered'); s.view_settings.view_transform = 'Standard'; s.view_settings.exposure = 0
 
@@ -123,7 +138,7 @@ class Bake:
         tops = [o for o in obs if o['top']]
         if tops:   # heightfields share one plan view
             P = [np.array([v.co for v in o.data.vertices]) for o in tops]; lo = np.min([p.min(0) for p in P], 0)[:2]; hi = np.max([p.max(0) for p in P], 0)[:2]; size = (hi - lo).max() * 1.004; lo = (lo + hi) / 2 - size / 2
-            for o, p in zip(tops, P): vi = np.empty(len(o.data.loops), int); o.data.loops.foreach_get('vertex_index', vi); o.data.uv_layers['Light'].data.foreach_set('uv', ((p[vi][:, :2] - lo) / size).ravel())
+            for o, p in zip(tops, P): vi = np.empty(len(o.data.loops), int); o.data.loops.foreach_get('vertex_index', vi); o.data.uv_layers['Light'].data.foreach_set('uv', ((p[vi][:, :2] - lo) / size).ravel()); o.data.uv_layers['Light'].active = True
             log(f'lightmap "{group}": plan view, {lm / size:.0f} texels/m'); return
         bpy.ops.object.select_all(action='DESELECT')
         for o in obs: o.select_set(True); o.data.uv_layers['Light'].active = True; bpy.context.view_layer.objects.active = o; o.scale = (o['texel'],) * 3
@@ -191,7 +206,7 @@ class Bake:
         def write(ob, name, L=None, lightmap=False):
             me = ob.data; me.calc_loop_triangles(); nl = len(me.loops)
             def get(c, a, n, t=np.float32): r = np.empty(len(c) * n, t); c.foreach_get(a, r); return r.reshape(-1, n) if n > 1 else r
-            vi = get(me.loops, 'vertex_index', 1, np.int32); P = get(me.vertices, 'co', 3)[vi]; N = get(me.corner_normals, 'vector', 3); U = get(me.uv_layers['UVMap'].data, 'uv', 2); C = get(me.color_attributes['Tint'].data, 'color', 4)[:, :3]
+            vi = get(me.loops, 'vertex_index', 1, np.int32); P = get(me.vertices, 'co', 3)[vi]; N = get(me.corner_normals, 'vector', 3); U = get(me.uv_layers['UVMap'].data, 'uv', 2); C = get(me.color_attributes['Mask' if 'Mask' in me.color_attributes else 'Tint'].data, 'color', 4)[:, :3]
             tri = get(me.loop_triangles, 'loops', 3, np.int32); T = lambda q: np.stack([q[:, 0], q[:, 2], -q[:, 1]], 1); P, N = T(P), T(N); lo, hi = P.min(0), P.max(0); ctr, half = (lo + hi) / 2, np.maximum((hi - lo) / 2, 1e-5); half[:] = half.max(); N /= np.maximum(np.linalg.norm(N, axis=1), 1e-9)[:, None]
             cols = [np.pad(np.round((P - ctr) / half * 32767).astype('<i2'), ((0, 0), (0, 1))), np.pad(np.round(N * 127).astype('i1'), ((0, 0), (0, 1))), U.astype('<f4'), np.pad(np.round(np.clip(C, 0, 1) * 65535).astype('<u2'), ((0, 0), (0, 1)), constant_values=65535)]
             fmt = [('POSITION', 5122, 'VEC3', 8, True), ('NORMAL', 5120, 'VEC3', 4, True), ('TEXCOORD_0', 5126, 'VEC2', None, False), ('COLOR_0', 5123, 'VEC4', None, True)]

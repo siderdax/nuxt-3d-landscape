@@ -168,8 +168,9 @@ void main() {
   gl_FragColor = vec4(max(c, vec3(0.0)), a);
 }`
 
+// waveTarget: a shared bakeWaves() result; waves: their strength
 // sky: a defineSky() object; skyCube: its baked cube; coastMeshes: what stands in the water
-export function createWater(renderer, { y, sky, skyCube, coastMeshes, camera, coast, size = 7000, coastSize = 768, floor = -14, top = 40, mirrorSize = [800, 450], layers = [0], sunColor = [1, 0.62, 0.31], fires = 2, fireColor = [1, 0.45, 0.14], waves: waveTarget, ...look }) {
+export function createWater(renderer, { y, sky, skyCube, coastMeshes, camera, coast, size = 7000, coastSize = 768, floor = -14, top = 40, mirrorSize = [800, 450], layers = [0], sunColor = [1, 0.62, 0.31], fires = 2, fireColor = [1, 0.45, 0.14], waveTarget, ...look }) {
   const o = { speed: 1, waves: 1, maxReflect: 0.82, mirror: [0.78, 0.35], reflectCap: 3, shallow: [0.06, 0.235, 0.235], deep: [0.01, 0.05, 0.085], murk: 0.42, crest: [0.055, 0.094, 0.066], glitter: 1, foam: 1, breakDepth: 1.05, foamColor: [0.6, 0.56, 0.58], haze: 0.00115, absorb: 1.15, ripples: '', finish: '', head: '', ...look, sky: sky.glsl, coast, floor, fires }
   const coastMap = bakeCoast(renderer, coastMeshes, y, coast, floor, top, coastSize), waves = waveTarget || bakeWaves(renderer)
   const mirror = createMirror(renderer, { y, width: mirrorSize[0], height: mirrorSize[1], layers })

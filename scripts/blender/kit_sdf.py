@@ -107,15 +107,15 @@ def paint(ob, body, fn, mat=FUR):
     a = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); a.data.foreach_set('color', np.concatenate([np.clip(c, 0, 1), ao[:, None]], 1).astype(np.float32).ravel()); me.materials.append(mat)
 
 
-def eyes(name, items):
+def eyes(name, items, seg=18):
     """items: (centre, radius, forward, iris colour or None, slit)"""
     bm = bmesh.new(); cols = []
     for c, r, f, iris, slit in items:
-        s = bmesh.ops.create_uvsphere(bm, u_segments=18, v_segments=14, radius=1); f = A(*f) / np.linalg.norm(A(*f))
+        s = bmesh.ops.create_uvsphere(bm, u_segments=seg, v_segments=max(6, seg * 3 // 4), radius=1); f = A(*f) / np.linalg.norm(A(*f))
         for vert in s['verts']:
             p = A(vert.co[0], vert.co[2], -vert.co[1]); d = float(p @ f); col = np.array([.012, .009, .008])
             if iris is not None:
-                side = p - f * d; pup = math.hypot(side[0] * (2.6 if slit else 1.2), side[1] * (0.75 if slit else 1.2)); col = np.where(pup < .46, .008, iris) * (1 if d > .35 else .3)
+                side = p - f * d; pup = math.hypot(side[0] * 2.6, side[1] * .75) if slit else float(np.linalg.norm(side)) * .95; col = np.where(pup < .46, .008, iris) * (1 if d > .35 else .3)
             cols.append(col); q = A(*c) + p * r; vert.co = (q[0], -q[2], q[1])
     me = bpy.data.meshes.new(name); bm.to_mesh(me); bm.free(); ob = bpy.data.objects.new(name, me); bpy.context.collection.objects.link(ob); me.shade_smooth()
     a = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); a.data.foreach_set('color', np.concatenate([np.array(cols), np.ones((len(cols), 1))], 1).astype(np.float32).ravel()); me.materials.append(WET); return ob

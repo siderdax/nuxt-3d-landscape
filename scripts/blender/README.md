@@ -6,11 +6,12 @@
 | --- | --- |
 | `kit_mesh.py` | mesh primitives (boxes, lathes, tubes, sheets) in Three.js coordinates, colour and noise helpers |
 | `kit_bake.py` | `Bake`: collects surfaces, props, moving parts and lamps, lights them with Cycles, writes the GLB and the lightmaps |
+| `kit_props.py` | props for any scene: boulders, timber, lashings, barrels, crates, lanterns, string lights, campfire, thatched roofs, umbrellas, boats, sign boards, the floor-height map |
 | `kit_sdf.py` | `Body`: animals as signed distance fields, polygonised, coloured and given eyes |
 | `export_sky.mjs <scene>` | the runtime sky as a float map for the bake (`.cache/<scene>-sky.f32`) |
 | `pack_glb.mjs <file>` | meshopt compression in place |
 
-The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `probe`), `sky`, `water`, `mirror`, leaf `cards` and `creature`.
+The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), leaf `cards`, and animals (`creature`, `school`, `gulls`).
 
 These scripts build the Blender-authored GLB assets used by the scenes in `app/composables/`.
 
@@ -36,11 +37,18 @@ These scripts build the Blender-authored GLB assets used by the scenes in `app/c
 
 | Script | Output |
 | --- | --- |
-| `build_ocean_dock.py` | `public/models/ocean/ocean-dock.glb` — weathered timber pier on pilings with lantern posts, railings, crates, barrels and lobster pots |
-| `build_ocean_hut.py` | `public/models/ocean/ocean-hut.glb` — beach harbor hut on a stone foundation with corrugated coral roof, striped awning, glowing serving hatch, weathervane fish and stone steps |
-| `build_ocean_sloop.py` | `public/models/ocean/ocean-sloop.glb` — cedar-strip sailing sloop (teal hull, coral-striped sails, mast, boom, bowsprit, cockpit helm and lanterns) |
-| `build_ocean_buoy.py` | `public/models/ocean/ocean-buoy.glb` — red harbor buoy with brass cage, bell and emissive beacon lamp |
-| `build_ocean_arch.py` | `public/models/ocean/ocean-arch.glb` — low-poly sea-stack rock arch and jagged spire for the horizon silhouette |
+| `build_ocean_world.py` | `public/models/ocean/ocean-world.glb` + `ocean-light.webp` — the whole island: terrain and reef, lighthouse, pier, beach bar, campfire, tide pools, sea arch, sloop, with sky, lantern and bounce light baked by Cycles |
+| `build_ocean_animals.py` | `public/models/ocean/ocean-animals.glb` — turtle, dolphin, manta, five kinds of reef fish, crab, pelican, macaw |
+
+```bash
+B="blender -b --factory-startup -P scripts/blender/build_ocean_world.py --"
+$B --views all --out /tmp/ --spp 14            # look at every viewpoint, no bake
+$B --fast 8                                    # rough bake, about 90 seconds
+$B                                             # full bake, about 10 minutes on 4 cores
+node scripts/blender/pack_glb.mjs public/models/ocean/ocean-world.glb
+```
+
+The GLB's extras carry what the runtime needs: `anchors` (plants, fires, beam), `ground` (walkable heights) and `layout` (decks, obstacles). Material names pick the runtime material: shared ones in `app/models/kit/world.js`, the island's own in `app/models/ocean/surfaces.js`.
 
 ## Cyclades
 
@@ -75,7 +83,6 @@ It needs `scripts/blender/.cache/cyclades-sky.f32`, the runtime sky as a float m
 - Material names matter to the runtime: `BodyPaint` is cloned and recoloured per car, and wheels are looked up by `wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR`.
 - Emissive materials (`LightWhite`, `LightRed`, `NeonCyan`, `NeonPink`, `RoofSign`, `ThrusterGlow`, `GlassLit`) are exported with emissive strength > 1 so they bloom in the Three.js post-processing pipeline.
 - Lake buildings front toward `-Y` in Blender (`+Z` in Three.js), and the launch/canoe bow points toward `-Y`. Lake emissive materials (`GlassWarm`, `Bulb`, `Lantern`) bloom via the landscape composer; smoke and wake sprites are added procedurally at runtime.
-- Ocean assets follow the same Z-up, forward-toward-`-Y` convention (dock steps at `+Y` shore end, dock extends toward `-Y`; hut front faces `-Y`; sloop/buoy origin at the waterline). Ocean emissive materials (`LanternGlow`, `GlassWarm`) feed the bloom composer; dock/hut/sloop/buoy point lights, chimney smoke and perched gulls are attached at runtime.
 - The caique and the animals face `-Y` in Blender (`+Z` in Three.js). The windmill's `Sails` node pivots on the hub and spins around its local Z axis; heads, ears and tails of the animals are bent in the vertex shader (`app/models/cyclades/animals.js`), so they need no separate nodes. `FurledCanvas` and `LanternGlow` on the caique are emissive and feed the bloom pass.
 
 ## Rebuilding

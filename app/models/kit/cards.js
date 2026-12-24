@@ -117,6 +117,7 @@ function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4]
             sh = receiveShadow ? getShadow(directionalShadowMap[0], directionalLightShadows[0].shadowMapSize, directionalLightShadows[0].shadowIntensity, directionalLightShadows[0].shadowBias, directionalLightShadows[0].shadowRadius, vDirectionalShadowCoord[0]) : 1.0;
           #endif
           reflectedLight.directDiffuse += directionalLights[0].color * sh * through * diffuseColor.rgb * vec3(${back.map((v) => v.toFixed(2)).join(', ')}) * vTip * ${through.toFixed(2)} * RECIPROCAL_PI; }
+        reflectedLight.directSpecular *= 0.35; // a card is not a mirror: real leaves scatter the glare
         #endif`)
   }
   m.customProgramCacheKey = () => 'card-' + name
