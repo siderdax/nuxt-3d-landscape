@@ -133,6 +133,13 @@ class Bake:
             co.location = (x, -z, y + eye); co.rotation_euler = d.to_track_quat('-Z', 'Y').to_euler(); s.render.filepath = opt('--out', '/tmp/') + n + '.jpg'; bpy.ops.render.render(write_still=True)
         log('rendered'); s.view_settings.view_transform = 'Standard'; s.view_settings.exposure = 0
 
+    def panorama(self, at, size=(512, 256), samples=128):
+        """the scene as the shiny things in it see it: equirectangular, centred on +x, stored as sqrt(light / 16) in <scene>-env.webp"""
+        s = self.sc; cam = bpy.data.cameras.new('p'); co = bpy.data.objects.new('p', cam); s.collection.objects.link(co); s.camera = co; cam.type = 'PANO'; cam.panorama_type = 'EQUIRECTANGULAR'; co.location = (at[0], -at[2], at[1]); co.rotation_euler = (math.pi / 2, 0, -math.pi / 2); cam.clip_end = 5000
+        s.render.resolution_x, s.render.resolution_y = size; s.cycles.samples = 24 if opt('--fast', 0) else samples; s.cycles.use_denoising = True; s.view_settings.view_transform = 'Raw'; s.render.image_settings.file_format = 'OPEN_EXR'; s.render.image_settings.color_depth = '32'; s.render.filepath = CACHE + 'env.exr'; bpy.ops.render.render(write_still=True)
+        im = bpy.data.images.load(CACHE + 'env.exr', check_existing=False); q = np.empty(size[0] * size[1] * 4, np.float32); im.pixels.foreach_get(q); q[:] = np.sqrt(np.clip(q / 16, 0, 1)); q[3::4] = 1; o = bpy.data.images.new('env', *size); o.colorspace_settings.name = 'Non-Color'; o.pixels.foreach_set(q)
+        o.filepath_raw = f'{self.out}{self.scene}-env.webp'; o.file_format = 'WEBP'; o.save(quality=95); s.view_settings.view_transform = 'Standard'; log('panorama', os.path.getsize(o.filepath_raw) // 1024, 'KB')
+
     # ---------- bake ----------
     def _light_uv(self, group, obs, lm):
         tops = [o for o in obs if o['top']]

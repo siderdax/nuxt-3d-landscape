@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 
-// Small weather and water effects: splashes, breath and chimney smoke, falling snow.
+// Small weather and water effects: splashes, breath and chimney smoke, falling snow, rain, fountains.
 
 const v3 = (a) => a.map((v) => v.toFixed(4)).join(', ')
 
@@ -109,4 +109,53 @@ export function createSnowfall(uTime, { count = 900, color = [0.30, 0.38, 0.47],
   points.renderOrder = 10
   points.layers.set(1)
   return { points, amount: uAmount, setHeight(h) { uH.value = h } }
+}
+
+// rain around the viewer as thin streaks; roofs: boxes [x1, x2, y1, y2, z1, z2] that keep it out
+export function createRain(uTime, { count = 1500, color = [0.34, 0.33, 0.42], box = [20, 12, 20], fall = 8.5, wind = [0.9, 0.35], length = 0.34, width = 0.0032, roofs = [] } = {}) {
+  const seed = new Float32Array(count * 4), n = Math.max(1, roofs.length), lo = [], hi = []
+  for (let i = 0; i < count * 4; i++) seed[i] = Math.random()
+  for (let i = 0; i < n; i++) { const r = roofs[i] || [0, 0, 0, 0, 0, 0]; lo.push(new THREE.Vector3(r[0], r[2], r[4])); hi.push(new THREE.Vector3(r[1], r[3], r[5])) }
+  const g = new THREE.InstancedBufferGeometry()
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, 0, 0, 1, 0, 0, 1, 1, 0, -1, 1, 0]), 3))
+  g.setIndex([0, 1, 2, 0, 2, 3])
+  g.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seed, 4))
+  g.instanceCount = count
+  const mesh = new THREE.Mesh(g, new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { uTime, uLo: { value: lo }, uHi: { value: hi } },
+    vertexShader: /* glsl */ `attribute vec4 aSeed; uniform float uTime; uniform vec3 uLo[${n}], uHi[${n}]; varying float vA; varying vec2 vQ;
+      void main() { vec3 box = vec3(${v3(box)}), v = vec3(${wind[0].toFixed(3)}, -${fall.toFixed(3)}, ${wind[1].toFixed(3)}) * (0.8 + aSeed.w * 0.45), c = cameraPosition + vec3(0.0, 1.5, 0.0);
+        vec3 p = c + (fract(aSeed.xyz + (v * uTime - c) / box) - 0.5) * box, dir = normalize(v), toEye = cameraPosition - p; float d = length(toEye); vec3 side = normalize(cross(dir, toEye) + 1e-5);
+        vA = smoothstep(0.7, 2.2, d) * smoothstep(${(box[0] / 2).toFixed(1)}, ${(box[0] / 3.4).toFixed(1)}, d) * step(0.02, p.y);
+        for (int i = 0; i < ${n}; i++) { vec3 a = step(uLo[i], p) * step(p, uHi[i]); vA *= 1.0 - a.x * a.y * a.z; }
+        vQ = position.xy; p += side * position.x * max(${width.toFixed(4)}, d * 0.0009) - dir * position.y * ${length.toFixed(3)} * (0.6 + aSeed.w * 0.7); gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0); if (vA <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`,
+    fragmentShader: `varying float vA; varying vec2 vQ; void main() { gl_FragColor = vec4(${v3(color)} * vA * (1.0 - abs(vQ.x)) * vQ.y * (1.0 - vQ.y) * 4.0 * 0.55, 1.0); }`
+  }))
+  mesh.frustumCulled = false
+  mesh.renderOrder = 10
+  mesh.layers.set(1)
+  return { mesh }
+}
+
+// fountain jets. list: [{ from: [x, y, z], to: [x, z], top (rise in metres), n (drops), spread }]
+export function createJets(uTime, list, { color = [0.55, 0.95, 1.1], size = 0.075, floor = 0 } = {}) {
+  const N = list.reduce((a, j) => a + (j.n || 90), 0), from = new Float32Array(N * 3), vel = new Float32Array(N * 3), seed = new Float32Array(N * 2), G = 9.8
+  let k = 0
+  for (const j of list) for (let i = 0; i < (j.n || 90); i++, k++) {
+    const up = Math.sqrt(2 * G * j.top) * (0.97 + Math.random() * 0.06), life = (up + Math.sqrt(Math.max(0, up * up + 2 * G * (j.from[1] - floor)))) / G, s = j.spread ?? 0.05
+    from.set(j.from, k * 3)
+    vel.set([(j.to[0] - j.from[0]) / life + (Math.random() - 0.5) * s, up, (j.to[1] - j.from[2]) / life + (Math.random() - 0.5) * s], k * 3)
+    seed.set([Math.random(), life], k * 2)
+  }
+  const g = new THREE.BufferGeometry(), uH = { value: 720 }
+  g.setAttribute('position', new THREE.BufferAttribute(from, 3)); g.setAttribute('aVel', new THREE.BufferAttribute(vel, 3)); g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 2))
+  g.computeBoundingSphere()
+  g.boundingSphere.radius += 6
+  const points = new THREE.Points(g, new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, uniforms: { uTime, uH },
+    vertexShader: `attribute vec3 aVel; attribute vec2 aSeed; uniform float uTime, uH; varying float vA; void main() { float f = fract(uTime / aSeed.y + aSeed.x), t = f * aSeed.y; vec3 p = position + aVel * t + vec3(0.0, -4.9 * t * t, 0.0); vec4 mv = viewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = clamp(${size.toFixed(4)} * (0.6 + f * 0.9) * uH * 0.7 / max(-mv.z, 0.1), 1.2, 40.0); vA = smoothstep(0.0, 0.03, f) * (0.75 - 0.45 * f); }`,
+    fragmentShader: `varying float vA; void main() { float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(${v3(color)}, smoothstep(1.0, 0.2, d) * vA); }`
+  }))
+  points.renderOrder = 7
+  return { points, setHeight(h) { uH.value = h } }
 }

@@ -138,7 +138,8 @@ const LIGHT_CHUNK = (vertexLit, scale, glossy, from, gain) => /* glsl */ `
 //   scale      brightest light the bake can store; gain multiplies it; from = where the sky light comes from
 //   tile       metres per texture repeat; packed = roughness is in the normal map's alpha
 //   weather / weatherRough  GLSL run after the albedo / roughness lookup; may use vWp and wn(p)
-//   mirror     { texture, matrix, y, f0, strength, bend, blur } planar reflection on horizontal faces
+//   mirror     { texture, matrix, y, f0, strength, bend, blur, stretch } planar reflection on horizontal
+//              faces; stretch draws it out toward the viewer with roughness, as on wet asphalt
 //   uniforms, head  extra uniforms and their declarations
 export function litMaterial(mat, { name, vertexLit = false, baked = true, scale = 2, gain = 1, from = [0.15, 0.80, -0.58], tile, packed = !!mat.normalMap, noise, glossy = false, weather = '', weatherRough = '', mirror, uniforms, head = '', finish = '' }) {
   mat.onBeforeCompile = (s) => {
@@ -169,7 +170,7 @@ export function litMaterial(mat, { name, vertexLit = false, baked = true, scale 
           float flat_ = smoothstep(0.90, 0.995, gW.y) * smoothstep(0.06, 0.02, abs(vWp.y - ${f3(mirror.y)}));
           vec4 mp = uMirrorM * vec4(vWp, 1.0); vec2 muv = mp.xy / max(mp.w, 1e-4) + nW.xz * ${f3(mirror.bend ?? 0.06)};
           float rq = clamp(roughnessFactor, 0.02, 1.0);
-          vec3 refl = min(textureLod(tMirror, muv, rq * ${f3(mirror.blur ?? 7)}).rgb, vec3(12.0));
+          vec3 refl = ${mirror.stretch ? `(min(textureLod(tMirror, muv, rq * ${f3(mirror.blur ?? 7)}).rgb, vec3(12.0)) * 0.4 + min(textureLod(tMirror, muv - vec2(0.0, rq * ${f3(mirror.stretch)}), 1.0 + rq * ${f3(mirror.blur ?? 7)}).rgb, vec3(12.0)) * 0.35 + min(textureLod(tMirror, muv - vec2(0.0, rq * ${f3(mirror.stretch * 2.4)}), 2.0 + rq * ${f3(mirror.blur ?? 7)}).rgb, vec3(12.0)) * 0.25)` : `min(textureLod(tMirror, muv, rq * ${f3(mirror.blur ?? 7)}).rgb, vec3(12.0))`};
           float nv = clamp(dot(normal, geometryViewDir), 0.0, 1.0), F = ${f3(mirror.f0 ?? 0.04)} + (1.0 - ${f3(mirror.f0 ?? 0.04)}) * pow(1.0 - nv, 5.0);
           outgoingLight += refl * F * flat_ * (1.0 - rq * 0.75) * ${f3(mirror.strength ?? 1)}; }
         #include <opaque_fragment>`)

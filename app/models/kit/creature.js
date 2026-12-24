@@ -12,8 +12,9 @@ export function createCreatureState(light, phase = 0) {
   return { look: { value: new THREE.Vector2() }, light: { value: light }, phase: { value: phase }, gait: { value: 0 }, extra: { value: new THREE.Vector4() } }
 }
 
-// hair: spatial frequency of the coat (0 = bare skin); wet: glossy skin that mirrors the sky
-export function creatureMaterial({ name, bend, uTime, state, hair = [260, 90, 170], hairDepth = 0.0035, hairFar = 9, roughness = 0.82, rim = 0.7, sky = [0.1, 0.9, -0.4], eps = 0.004, wet = false, shade = '' }) {
+// hair: spatial frequency of the coat (0 = bare skin); wet: glossy skin that mirrors the sky;
+// shade (GLSL after the albedo) may use uniforms declared in head
+export function creatureMaterial({ name, bend, uTime, state, hair = [260, 90, 170], hairDepth = 0.0035, hairFar = 9, roughness = 0.82, rim = 0.7, sky = [0.1, 0.9, -0.4], eps = 0.004, wet = false, shade = '', head = '' }) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness }), furry = hair && hair[0] > 0, f = (v) => v.toFixed(5)
   m.onBeforeCompile = (s) => {
     Object.assign(s.uniforms, { uTime, uLook: state.look, uLit: state.light, uPhase: state.phase, uGait: state.gait, uExtra: state.extra })
@@ -24,7 +25,7 @@ export function creatureMaterial({ name, bend, uTime, state, hair = [260, 90, 17
         vec3 objectNormal = normalize(cross(bendPoint(position + tA * ${f(eps)}) - bp, bendPoint(position + tB * ${f(eps)}) - bp)); if (dot(objectNormal, normal) < 0.0) objectNormal = -objectNormal;`)
       .replace('#include <begin_vertex>', 'vec3 transformed = bp; vObj = position; vAo = color.a;')
     s.fragmentShader = s.fragmentShader
-      .replace('#include <common>', `#include <common>\nuniform vec3 uLit; uniform float uTime; varying vec3 vObj; varying float vAo;
+      .replace('#include <common>', `#include <common>\nuniform vec3 uLit; uniform float uTime; varying vec3 vObj; varying float vAo; ${head}
         float fh(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
         float fn(vec3 x) { vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f); return mix(mix(mix(fh(i), fh(i + vec3(1,0,0)), f.x), mix(fh(i + vec3(0,1,0)), fh(i + vec3(1,1,0)), f.x), f.y), mix(mix(fh(i + vec3(0,0,1)), fh(i + vec3(1,0,1)), f.x), mix(fh(i + vec3(0,1,1)), fh(i + vec3(1,1,1)), f.x), f.y), f.z); }`)
       .replace('#include <color_fragment>', `
