@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { glance, spawnCreature } from '../kit/creature'
+import { createSplash } from '../kit/particles'
 import { createSwarm } from '../kit/school'
 
 // Sea life and birds (scripts/blender/build_ocean_animals.py). Fine markings are drawn here, per
@@ -141,10 +142,9 @@ export function createLife(gltf, { sampleLight, uTime, camera, ground, layout, w
 
   // ---------- birds that sit and watch ----------
   const perch = (name, x, y, z, ry, scale = 1) => { const a = spawn(name, { light: sampleLight(x, y + 0.3, z, 1.4), phase: x * 3.1 + z, scale }); a.node.position.set(x, y, z); a.node.rotation.y = ry; pets.push([a, name === 'Pelican' ? { headY: 0.86, yawMax: 0.9, near: [3, 7] } : { headY: 0.27, yawMax: 1.1, near: [2.5, 6], pitch: [-0.5, 0.3] }]) }
-  const [px, , , , pw, py] = layout.pier, [ex0, , ez0] = layout.end
+  const [px, , , , pw, py] = layout.pier, [ex0] = layout.end
   perch('Pelican', px + pw + 0.08, py + 0.96, -12.5, -2.0, 0.95)
   perch('Pelican', ex0 + 0.15, py + 0.96, -28.9, 0.6)
-  void ez0
   const [hx, hz, hr] = layout.hut, at = (a, b) => [hx + a * Math.cos(hr) + b * Math.sin(hr), hz - a * Math.sin(hr) + b * Math.cos(hr)]
   const m1 = at(2.55, 0.95), m2 = at(-2.98, 2.1)
   perch('Macaw', m1[0], layout.hut[5] - 0.15 + 1.14, m1[1], hr + 0.5)
@@ -158,32 +158,5 @@ export function createLife(gltf, { sampleLight, uTime, camera, ground, layout, w
       for (const [a, o] of pets) glance(a, camera, t, dt, o)
       splash.update(t)
     }
-  }
-}
-
-// drops thrown up where a dolphin breaks the surface
-function createSplash() {
-  const N = 90, G = 4, seed = new Float32Array(N * G * 3), slot = new Float32Array(N * G)
-  for (let i = 0; i < N * G; i++) { seed.set([Math.random(), Math.random(), Math.random()], i * 3); slot[i] = Math.floor(i / N) }
-  const g = new THREE.BufferGeometry()
-  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * G * 3), 3)); g.setAttribute('aSeed', new THREE.BufferAttribute(seed, 3)); g.setAttribute('aSlot', new THREE.BufferAttribute(slot, 1))
-  const at = Array.from({ length: G }, () => new THREE.Vector4(0, -50, 0, 0)), born = new THREE.Vector4(-99, -99, -99, -99)
-  const m = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, uniforms: { uT: { value: 0 }, uH: { value: 720 }, uAt: { value: at }, uBorn: { value: born } },
-    vertexShader: /* glsl */ `attribute vec3 aSeed; attribute float aSlot; uniform float uT, uH; uniform vec4 uAt[4], uBorn; varying float vA;
-      void main() { int s = int(aSlot + 0.5); float age = uT - uBorn[s], life = 0.7 + aSeed.x * 0.8, f = age / life, a = aSeed.y * 6.2832, k = uAt[s].w;
-        vec3 v = vec3(cos(a) * (0.5 + aSeed.z * 1.5), 2.2 + aSeed.x * 3.6, sin(a) * (0.5 + aSeed.z * 1.5)) * k; vec3 p = uAt[s].xyz + vec3(cos(a), 0.0, sin(a)) * 0.35 + v * age + vec3(0.0, -4.9 * age * age, 0.0);
-        vA = (f > 0.0 && f < 1.0 && p.y > uAt[s].y - 0.1) ? (1.0 - f) * 0.85 : 0.0; vec4 mv = viewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = vA > 0.0 ? (0.05 + aSeed.z * 0.16 + f * 0.2) * uH * 0.7 / -mv.z : 0.0; }`,
-    fragmentShader: 'varying float vA; void main() { float d = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(1.25, 0.98, 0.88, smoothstep(1.0, 0.1, d) * vA); }'
-  })
-  const points = new THREE.Points(g, m)
-  points.frustumCulled = false
-  points.renderOrder = 7
-  points.layers.set(1)
-  let n = 0
-  return {
-    points, setHeight(h) { m.uniforms.uH.value = h },
-    fire(x, y, z, t, k) { at[n].set(x, y, z, k); born.setComponent(n, t); n = (n + 1) % G },
-    update(t) { m.uniforms.uT.value = t }
   }
 }

@@ -34,12 +34,17 @@ def pebbles(n, at, r=(.04, .12), tint='#8d8578', buf='Stone'):
 
 # ---------- timber ----------
 def plank(F, c, s, tint=WOODG, r=.008, k=.16, buf='Wood'): box(D[buf], F, c, s, vary(tint, k), r)
+def logend(B, G, r, tint, seg=12):
+    """sawn end of a log: the grain runs around it as year rings"""
+    q = [.98, .74, .5, .26, .02]; o = r * 37 % 1; V = [(math.cos(j / seg * 2 * PI) * r * k, .006 * (1 - k), math.sin(j / seg * 2 * PI) * r * k) for k in q for j in range(seg)]
+    f = [[i * seg + j, (i + 1) * seg + j, (i + 1) * seg + (j + 1) % seg, i * seg + (j + 1) % seg] for i in range(4) for j in range(seg)]; U = [[(q[i + a] * r * 1.6 + o, (j + b) * .012) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))] for i in range(4) for j in range(seg)]
+    B.add(G(np.array(V)), f, U, tint)
 def pole(F, p, q, r, tint=WOODD, seg=12, cut=True, buf='Wood'):
     a, b = np.array(p, float), np.array(q, float); n = 7; P = [a + (b - a) * t + np.array([math.sin(t * 5 + r * 90), math.cos(t * 4 + r * 70), math.sin(t * 6)]) * r * .10 for t in np.linspace(0, 1, n)]
     tube(D[buf], F, P, [r * (1 + .06 * math.sin(i * 2.1 + r * 50)) for i in range(n)], tint, seg, False)
     if cut:
         d = (b - a) / np.linalg.norm(b - a)
-        for e, s in ((P[0], -1), (P[-1], 1)): G = frame_along(F, e, d * s); lathe(D[buf], G, [(r * .98, 0), (r * .9, .004), (r * .5, .006), (0.002, .007)], srgb('#c9a677'), seg, close_bottom=False)
+        for e, s in ((P[0], -1), (P[-1], 1)): G = frame_along(F, e, d * s); logend(D[buf], G, r, srgb('#c9a677'), seg)
 def frame_along(F, p, d):
     """frame at p whose local y axis points along d"""
     d = np.asarray(d, float); d = d / np.linalg.norm(d); a = np.array([1, 0, 0.0]) if abs(d[0]) < .9 else np.array([0, 0, 1.0]); r = np.cross(d, a); r /= np.linalg.norm(r); n = np.cross(r, d); G = Frame(F(np.array([p]))[0]); G.m = np.array([r, d, n]) @ F.m; return G

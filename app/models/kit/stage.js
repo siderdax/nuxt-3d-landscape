@@ -88,6 +88,7 @@ export function createStage(container, { exposure = 1, fov = 72, far = 4200, blo
         if (slow > 2 && stage.scale > 0.6) { stage.scale -= 0.15; slow = 0; warm = 0; stage.resize() }
       }
       update(dt)
+      if (!stage.ready) return // drawing now would compile every shader one by one and block the page
       for (const f of stage.life) f(stage.uTime.value, dt)
       composer.render()
     }

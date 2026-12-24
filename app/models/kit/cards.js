@@ -86,7 +86,7 @@ vec3 windAt(vec3 p, float t) {
 const DROOP = 'transformed.z -= aCard.z * uv.y * uv.y; transformed.y -= aCard.z * aCard.z * uv.y * uv.y * uv.y * 0.35;'
 const RECT = '#include <uv_vertex>\nvMapUv = aRect.xy + vec2(uv.x, 1.0 - uv.y) * aRect.zw;'
 
-function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4], back = [1.05, 1.0, 0.55], through = 1, sheen = [0.4, 0.45, 0.55], alphaTest = 0.42, roughness = 0.62 }) {
+function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4], back = [1.05, 1.0, 0.55], through = 1, sheen = [0.4, 0.45, 0.55], alphaTest = 0.42, roughness = 0.62, tweak = '' }) {
   const m = new THREE.MeshStandardMaterial({ map: atlas, alphaTest, side: THREE.DoubleSide, roughness, envMapIntensity: 0.4 })
   m.alphaToCoverage = true
   m.onBeforeCompile = (s) => {
@@ -104,6 +104,7 @@ function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4]
       .replace('#include <fog_vertex>', '#include <fog_vertex>\nvLit = aLight; vTip = aCard.y;')
     s.fragmentShader = s.fragmentShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vLit; varying float vTip;')
+      .replace('#include <color_fragment>', `#include <color_fragment>\n${tweak}`)
       .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\n#ifdef DOUBLE_SIDED\n normal *= faceDirection; nonPerturbedNormal = normal;\n#endif')
       .replace('#include <lights_fragment_maps>', `
         irradiance += vLit * PI * (0.72 + 0.38 * dot(normal, normalize((viewMatrix * vec4(${sky.map((v) => v.toFixed(2)).join(', ')}, 0.0)).xyz)));
@@ -111,12 +112,12 @@ function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4]
       // light through the leaf: sun behind, viewer in front
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
         #if NUM_DIR_LIGHTS > 0
-        { vec3 L = directionalLights[0].direction; float through = clamp(-dot(normal, L), 0.0, 1.0) * 0.55 + pow(clamp(dot(-geometryViewDir, L), 0.0, 1.0), 5.0) * 0.7;
+        ${through > 0 ? /* glsl */ `{ vec3 L = directionalLights[0].direction; float through = clamp(-dot(normal, L), 0.0, 1.0) * 0.55 + pow(clamp(dot(-geometryViewDir, L), 0.0, 1.0), 5.0) * 0.7;
           float sh = 1.0;
           #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
             sh = receiveShadow ? getShadow(directionalShadowMap[0], directionalLightShadows[0].shadowMapSize, directionalLightShadows[0].shadowIntensity, directionalLightShadows[0].shadowBias, directionalLightShadows[0].shadowRadius, vDirectionalShadowCoord[0]) : 1.0;
           #endif
-          reflectedLight.directDiffuse += directionalLights[0].color * sh * through * diffuseColor.rgb * vec3(${back.map((v) => v.toFixed(2)).join(', ')}) * vTip * ${through.toFixed(2)} * RECIPROCAL_PI; }
+          reflectedLight.directDiffuse += directionalLights[0].color * sh * through * diffuseColor.rgb * vec3(${back.map((v) => v.toFixed(2)).join(', ')}) * vTip * ${through.toFixed(2)} * RECIPROCAL_PI; }` : ''}
         reflectedLight.directSpecular *= 0.35; // a card is not a mirror: real leaves scatter the glare
         #endif`)
   }

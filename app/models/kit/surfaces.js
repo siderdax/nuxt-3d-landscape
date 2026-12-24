@@ -128,11 +128,12 @@ const LIGHT_CHUNK = (vertexLit, scale, glossy, from, gain) => /* glsl */ `
 #endif
 #if defined( USE_ENVMAP ) && defined( RE_IndirectSpecular )
   float specOcc = clamp( dot( bakedLight, vec3( 0.7 ) ), 0.0, 1.0 );
-  ${glossy ? 'radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness ) * specOcc;' : 'radiance += bakedLight; // too rough to tell a reflection from diffuse light'}
+  ${typeof glossy === 'string' ? `if ( ${glossy} )` : ''} ${glossy ? 'radiance += getIBLRadiance( geometryViewDir, geometryNormal, material.roughness ) * specOcc;' : ''} ${typeof glossy === 'string' ? 'else' : ''} ${glossy === true ? '' : 'radiance += bakedLight; // too rough to tell a reflection from diffuse light'}
 #endif
 `
 
 // mat: a MeshStandardMaterial. Options:
+//   glossy     reflects the environment map; a string is a GLSL condition for where it does
 //   vertexLit  light from the _LIGHT attribute instead of the lightmap; baked: false = no baked light
 //   scale      brightest light the bake can store; gain multiplies it; from = where the sky light comes from
 //   tile       metres per texture repeat; packed = roughness is in the normal map's alpha

@@ -11,7 +11,7 @@
 | `export_sky.mjs <scene>` | the runtime sky as a float map for the bake (`.cache/<scene>-sky.f32`) |
 | `pack_glb.mjs <file>` | meshopt compression in place |
 
-The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), leaf `cards`, and animals (`creature`, `school`, `gulls`).
+The runtime counterparts live in `app/models/kit/`: engine (`stage`, `walker`, `useWalkScene`), baked-light materials (`surfaces`, `recipes`, `terrain`, `probe`), loading a baked world (`world`, `ground`), `sky`, `water`, `mirror`, `atmosphere` (islands, fire, drifting petals and dust), `night` (stars, moon, aurora), `particles` (splashes, smoke and breath, snowfall), leaf `cards`, and animals (`creature`, `school`, `gulls`).
 
 These scripts build the Blender-authored GLB assets used by the scenes in `app/composables/`.
 
@@ -49,6 +49,15 @@ node scripts/blender/pack_glb.mjs public/models/ocean/ocean-world.glb
 ```
 
 The GLB's extras carry what the runtime needs: `anchors` (plants, fires, beam), `ground` (walkable heights) and `layout` (decks, obstacles). Material names pick the runtime material: shared ones in `app/models/kit/world.js`, the island's own in `app/models/ocean/surfaces.js`.
+
+## Arctic
+
+| Script | Output |
+| --- | --- |
+| `build_arctic_world.py` | `public/models/arctic/arctic-world.glb` + `arctic-light.webp` — a fjord in the polar night: glacier with a walkable ice cave, floes and icebergs, log cabin, glass dome, igloo, glowing tent, campfire, sledge, spruce trunks and distant peaks, lit by the moon, the aurora and lamps |
+| `build_arctic_animals.py` | `public/models/arctic/arctic-animals.glb` — reindeer, arctic fox, ringed seal and pup, orca, huskies (standing and sitting), snowy owl |
+
+Built and packed exactly like the Ocean scene; export the sky first with `node scripts/blender/export_sky.mjs arctic`.
 
 ## Cyclades
 

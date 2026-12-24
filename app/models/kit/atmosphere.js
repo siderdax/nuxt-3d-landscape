@@ -69,8 +69,8 @@ export function createIslands({ list, y: seaY, sky, sunColor = [1, 0.62, 0.31], 
 }
 
 // ---------- campfire: three crossed volumes of scrolling flame plus embers ----------
-// size scales the flames (torches: 0.3), embers: false leaves out sparks and smoke
-export function createCampfire(pos, uTime, { size = 1, embers = true } = {}) {
+// size scales the flames (torches: 0.3), embers: false leaves out sparks and smoke, gain: brightness
+export function createCampfire(pos, uTime, { size = 1, embers = true, gain = 1 } = {}) {
   const group = new THREE.Group()
   group.position.copy(pos)
   group.scale.setScalar(size)
@@ -94,7 +94,7 @@ export function createCampfire(pos, uTime, { size = 1, embers = true } = {}) {
         float a = smoothstep(w, w * 0.1, abs(p.x)) * smoothstep(1.0, 0.25, p.y + (1.0 - f) * 0.75) * smoothstep(0.0, 0.10, p.y);
         a *= 0.55 + f * 0.9;
         vec3 c = mix(vec3(0.95, 0.13, 0.015), vec3(1.7, 0.62, 0.10), smoothstep(0.15, 0.75, a)); c = mix(c, vec3(2.0, 1.35, 0.55), smoothstep(0.75, 1.2, a));
-        gl_FragColor = vec4(c * a * 1.25, min(a * 0.8, 0.9));
+        gl_FragColor = vec4(c * a * ${(1.25 * gain).toFixed(4)}, min(a * 0.8, 0.9));
       }`
   })
   const flames = new THREE.InstancedMesh(geo, mat, 3), m = new THREE.Matrix4()
@@ -115,7 +115,7 @@ export function createCampfire(pos, uTime, { size = 1, embers = true } = {}) {
         vec3 p = vec3(cos(a) * 0.12, 0.25, sin(a) * 0.12) + vec3(0.25 + sin(uTime * 2.0 + a * 3.0) * 0.14, mix(1.7, 3.6, vKind), 0.30 + cos(uTime * 1.6 + a * 5.0) * 0.14) * f * (1.0 + aSeed.y * 0.5);
         vA = mix(1.0 - f, sin(f * 3.14159) * 0.15, vKind); vec4 mv = modelViewMatrix * vec4(p, 1.0); gl_Position = projectionMatrix * mv;
         gl_PointSize = mix(0.022, 0.3 + f * 0.8, vKind) * uH * 0.7 / -mv.z; }`,
-    fragmentShader: `varying float vA, vKind; void main() { float d = length(gl_PointCoord - 0.5) * 2.0; float a = smoothstep(1.0, mix(0.2, 0.0, vKind), d) * vA; gl_FragColor = vec4(mix(vec3(4.0, 1.3, 0.25), vec3(0.62, 0.52, 0.50), vKind), a); }`
+    fragmentShader: `varying float vA, vKind; void main() { float d = length(gl_PointCoord - 0.5) * 2.0; float a = smoothstep(1.0, mix(0.2, 0.0, vKind), d) * vA; gl_FragColor = vec4(mix(vec3(4.0, 1.3, 0.25), vec3(0.62, 0.52, 0.50), vKind) * ${gain.toFixed(4)}, a); }`
   })
   const points = new THREE.Points(pg, pm)
   points.frustumCulled = false
