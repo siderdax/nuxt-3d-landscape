@@ -25,6 +25,26 @@ export function createGradePass({ saturation = 1.22, shadows = [0.95, 0.99, 1.08
   return pass
 }
 
+// On Windows a shader can link and still not exist: only the log tells that Direct3D refused it.
+// Drawing with one can take the graphics driver down, after which the browser blocks 3D for the
+// whole site. Better a scene without that object.
+function hideBroken(renderer, scene) {
+  const count = (log, word) => log.split(word).length - 1
+  const broken = new Set(renderer.info.programs.filter((p) => {
+    p.getUniforms() // makes three read the log
+    const d = p.diagnostics
+    return d && (!d.runnable || count(d.programLog, 'shader compilation failed') > count(d.programLog, 'Retrying with'))
+  }))
+  if (!broken.size) return
+  scene.traverse((o) => {
+    for (const m of [o.material].flat()) {
+      if (!m || ![...(renderer.properties.get(m).programs?.values() ?? [])].some((p) => broken.has(p))) continue
+      m.visible = false
+      console.error(`left out "${o.name || m.name || m.type}": its shader does not compile on this device`)
+    }
+  })
+}
+
 export function createStage(container, { exposure = 1, fov = 72, far = 4200, bloom: [strength, radius, threshold] = [0.13, 0.5, 1.9], grade } = {}) {
   const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
   renderer.toneMapping = THREE.AgXToneMapping
@@ -105,7 +125,9 @@ export function createStage(container, { exposure = 1, fov = 72, far = 4200, blo
     renderer.shadowMap.needsUpdate = true
     renderer.setRenderTarget(composer.readBuffer)
     await renderer.compileAsync(scene, camera)
-    if (!stage.disposed) renderer.setRenderTarget(null)
+    if (stage.disposed) return
+    renderer.setRenderTarget(null)
+    hideBroken(renderer, scene)
   }
 
   stage.dispose = () => {

@@ -1,6 +1,9 @@
 <template>
   <div ref="containerRef" class="scene-container" :style="theme">
-    <div class="fade-veil" :class="{ active: spotFade }"><span v-if="spotFade" class="loading">Loading scene…</span></div>
+    <div class="fade-veil" :class="{ active: spotFade || failed }">
+      <p v-if="failed" class="failed">This browser has stopped 3D graphics for this page.<br>Close every browser window, open it again and come back.</p>
+      <span v-else-if="spotFade" class="loading">Loading scene…</span>
+    </div>
     <div class="overlay">
       <h1 class="title">{{ title }}</h1>
       <p class="subtitle">
@@ -35,7 +38,7 @@ const props = defineProps({
 
 const theme = sceneThemes[props.theme]
 const containerRef = ref(null)
-const { init, dispose, spotOn, spotKey, spotFade } = props.scene(containerRef)
+const { init, dispose, spotOn, spotKey, spotFade, failed } = props.scene(containerRef)
 
 onMounted(init)
 onBeforeUnmount(dispose)
@@ -75,6 +78,18 @@ onBeforeUnmount(dispose)
   color: rgba(255, 255, 255, 0.7);
   opacity: 0;
   animation: loading 1.8s ease-in-out 0.9s infinite alternate;
+}
+
+.failed {
+  position: absolute;
+  top: 45%;
+  left: 0;
+  right: 0;
+  padding: 0 2rem;
+  text-align: center;
+  line-height: 1.7;
+  color: #fff;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
 }
 
 @keyframes loading {

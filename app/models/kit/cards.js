@@ -127,6 +127,7 @@ function cardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4]
 
 // The same look for scenes with tens of thousands of cards: light and shadow are worked out per
 // vertex (cards are small and have no normal map), so overlapping leaves cost one texture read each.
+// The shadow map must be read with texture(): Direct3D has no textureLod() for it in a vertex shader.
 function lightCardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, -0.4], back = [1.05, 1.0, 0.55], through = 1, sheen = [0.4, 0.45, 0.55], alphaTest = 0.42 }) {
   const v3 = (a) => `vec3(${a.map((v) => v.toFixed(3)).join(', ')})`
   const m = new THREE.ShaderMaterial({
@@ -141,7 +142,7 @@ function lightCardMaterial(name, atlas, uTime, { round = 0.55, sky = [0.1, 0.9, 
       #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
         uniform mat4 directionalShadowMatrix[NUM_DIR_LIGHT_SHADOWS]; uniform highp sampler2DShadow directionalShadowMap[NUM_DIR_LIGHT_SHADOWS];
         float sunAt(vec3 p) { vec3 c = (directionalShadowMatrix[0] * vec4(p, 1.0)).xyz; if (min(c.x, c.y) < 0.0 || max(c.x, max(c.y, c.z)) > 1.0) return 1.0; c.z -= 0.0006;
-          return (textureLod(directionalShadowMap[0], c, 0.0) + textureLod(directionalShadowMap[0], c + vec3(0.0005, 0.0007, 0.0), 0.0) + textureLod(directionalShadowMap[0], c - vec3(0.0004, -0.0006, 0.0), 0.0)) / 3.0; }
+          return (texture(directionalShadowMap[0], c) + texture(directionalShadowMap[0], c + vec3(0.0005, 0.0007, 0.0)) + texture(directionalShadowMap[0], c - vec3(0.0004, -0.0006, 0.0))) / 3.0; }
       #else
         float sunAt(vec3 p) { return 1.0; }
       #endif
